@@ -341,13 +341,21 @@ fn clone_repo(url: &str, dest: &Path) -> Result<()> {
     }
     let output = std::process::Command::new("git")
         .args(["clone", "--filter=blob:none", url, &dest.to_string_lossy()])
+        // Never block `rq sync` on an interactive credential prompt; fail instead.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .with_context(|| format!("cloning {url}"))?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let hint = if stderr.contains("terminal prompts disabled") {
+            " (git needs credentials for this repo; for GitHub, run `gh auth setup-git` or use an SSH remote)"
+        } else {
+            ""
+        };
         bail!(
-            "cloning {url} into {} failed: {}",
+            "cloning {url} into {} failed: {}{hint}",
             dest.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr.trim()
         );
     }
     Ok(())

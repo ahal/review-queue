@@ -52,6 +52,8 @@ impl JjVcs {
         let output = Command::new("jj")
             .current_dir(dir)
             .args(args)
+            // Fetches run unattended; fail rather than block on a credential prompt.
+            .env("GIT_TERMINAL_PROMPT", "0")
             .output()
             .with_context(|| format!("running `jj {}` in {}", args.join(" "), dir.display()))?;
         if !output.status.success() {
