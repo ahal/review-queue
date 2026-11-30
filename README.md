@@ -77,16 +77,24 @@ url = "https://phabricator.services.mozilla.com"
 Open targets are configured by id. Browser is built in and only allows `description` and `key`
 overrides. Its default key is `o`; set `key = ""` to unbind it. Custom targets require a command
 and may have a single character shortcut. The keys `j k h l q d f r ?` are reserved; shortcuts
-must be unique. Enter always opens the picker, ordered browser, then custom targets by id.
+must be unique. Enter always opens the picker, ordered browser, lrv, then custom targets by id.
+
+When [`lrv`](https://github.com/padenot/lrv) is on `PATH`, a built-in `lrv` target opens the
+review's whole stack with `lrv --series "$RQ_SERIES"`, even if the workspace is positioned on a
+lower patch. It has no default key. Set `description`/`key` under `[targets.lrv]`, or give it a
+`command` to replace the invocation.
 
 ```toml
 [targets.browser]
 key = "o"
 
+[targets.lrv]
+key = "v"
+
 [targets.diffview]
 description = "Diffview"         # shown in the picker; defaults to the table id
 command = "nvim +DiffviewOpen"   # run via sh -c
-key = "v"                        # optional
+key = "D"                        # optional
 workspace = true                 # default: fetch first, run in the workspace
 wait = true                      # default: suspend TUI until exit; false detaches
 
@@ -96,7 +104,8 @@ workspace = false                # run immediately in rq's cwd, without fetching
 ```
 
 Commands receive `RQ_REVIEW` (`source/id`), `RQ_SOURCE`, `RQ_ID`, and `RQ_URL`.
-`RQ_WORKSPACE` is set only for targets running in a workspace. Detached commands have null
+`RQ_WORKSPACE` and `RQ_SERIES` are set only for targets running in a workspace. `RQ_SERIES` is
+the stack's revision range (a jj revset or a git `base..tip`), for tools that review a series. Detached commands have null
 stdin/stdout/stderr.
 The old `open_command` and `open_command_wait` settings have been replaced by
 `[targets.<id>]`; move the command and wait setting into a custom target.

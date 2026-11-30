@@ -24,19 +24,55 @@ pub struct Target {
     pub action: Action,
 }
 
+/// Opens the whole stack, not just the positioned patch; `RQ_SERIES` is always set for
+/// workspace targets, so the `:?` only fires if computing it failed.
+const LRV_COMMAND: &str =
+    r#"exec lrv --series "${RQ_SERIES:?could not determine the stack's range}""#;
+
 pub fn resolve(cfg: &BTreeMap<String, TargetConfig>) -> Result<Vec<Target>> {
+    resolve_with(cfg, on_path("lrv"))
+}
+
+/// `resolve`, with whether `lrv` is installed given rather than looked up.
+pub(crate) fn resolve_with(cfg: &BTreeMap<String, TargetConfig>, lrv: bool) -> Result<Vec<Target>> {
     let mut targets = vec![Target {
         id: "browser".into(),
         description: "Open in browser".into(),
         key: Some('o'),
         action: Action::Browser,
     }];
+    // Offered when installed, or when configured (so a missing binary fails loudly on use rather
+    // than the config erroring).
+    if lrv || cfg.contains_key("lrv") {
+        targets.push(Target {
+            id: "lrv".into(),
+            description: "Open in lrv".into(),
+            key: None,
+            action: Action::Command {
+                command: LRV_COMMAND.into(),
+                workspace: true,
+                wait: true,
+            },
+        });
+    }
     for (id, config) in cfg {
         let target = if let Some(idx) = targets.iter().position(|t| t.id == *id) {
-            if config.has_command_options {
-                bail!("built-in target `{id}` only allows description and key");
+            let target = &mut targets[idx];
+            match (&config.command, &target.action) {
+                // A command replaces the built-in lrv invocation wholesale.
+                (Some(command), Action::Command { .. }) => {
+                    target.action = Action::Command {
+                        command: command.clone(),
+                        workspace: config.workspace,
+                        wait: config.wait,
+                    };
+                }
+                _ if config.has_command_options => {
+                    bail!("built-in target `{id}` only allows description and key");
+                }
+                _ => {}
             }
-            &mut targets[idx]
+            target
         } else {
             let Some(command) = &config.command else {
                 if id == "workspace" {
@@ -84,18 +120,29 @@ pub fn resolve(cfg: &BTreeMap<String, TargetConfig>) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
+/// Whether an executable named `name` is on `PATH`.
+fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            std::fs::metadata(dir.join(name))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
 
     fn configured(text: &str) -> Result<Vec<Target>> {
-        resolve(&toml::from_str::<Config>(text).unwrap().targets)
+        resolve_with(&toml::from_str::<Config>(text).unwrap().targets, false)
     }
 
     #[test]
     fn defaults() {
-        let targets = resolve(&BTreeMap::new()).unwrap();
+        let targets = resolve_with(&BTreeMap::new(), false).unwrap();
         assert_eq!(
             targets.iter().map(|t| t.key).collect::<Vec<_>>(),
             [Some('o')]
@@ -142,6 +189,35 @@ key = "w"
             err.to_string()
                 .contains("built-in `workspace` target was removed")
         );
+    }
+
+    #[test]
+    fn lrv_builtin() {
+        let ids = |targets: &[Target]| targets.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let empty = BTreeMap::new();
+        assert_eq!(ids(&resolve_with(&empty, false).unwrap()), ["browser"]);
+        let targets = resolve_with(&empty, true).unwrap();
+        assert_eq!(ids(&targets), ["browser", "lrv"]);
+        assert_eq!(targets[1].key, None);
+        assert!(matches!(
+            &targets[1].action,
+            Action::Command { command, workspace: true, wait: true } if command == LRV_COMMAND
+        ));
+
+        // Configuring it offers it even when not found on PATH.
+        let targets = configured("[targets.lrv]\nkey = 'v'\ndescription = 'Review'").unwrap();
+        assert_eq!(ids(&targets), ["browser", "lrv"]);
+        assert_eq!(targets[1].key, Some('v'));
+        assert_eq!(targets[1].description, "Review");
+
+        // A command overrides the built-in invocation.
+        let targets = configured("[targets.lrv]\ncommand = 'lrv'\nwait = false").unwrap();
+        assert!(matches!(
+            &targets[1].action,
+            Action::Command { command, workspace: true, wait: false } if command == "lrv"
+        ));
+
+        assert!(configured("[targets.lrv]\nwait = false").is_err());
     }
 
     #[test]

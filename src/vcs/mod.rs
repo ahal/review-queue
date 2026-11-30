@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::config::VcsKind;
 use crate::source::Checkout;
 
 pub mod git;
@@ -41,6 +42,18 @@ pub(crate) fn pin_name(pin: &str) -> Option<&str> {
     let rest = pin.strip_prefix("review-queue/")?;
     let (name, version) = rest.rsplit_once('/')?;
     (!name.is_empty() && !version.is_empty()).then_some(name)
+}
+
+/// The revision range covering a workspace's whole stack (`RQ_SERIES`), for tools like `lrv
+/// --series`. It reaches the stack's pinned tip even when the workspace is positioned on a lower
+/// patch. `name` and `head` are the workspace's pin name (stack id) and recorded tip.
+pub fn series(kind: VcsKind, repo: &Path, name: &str, head: &str) -> Result<String> {
+    Ok(match kind {
+        // Follow the pins rather than `head`, so a stack the user rewrote in the workspace (new
+        // commit ids) is still found via its bookmarks.
+        VcsKind::Jj => format!("trunk()..(@-:: & bookmarks(glob:\"review-queue/{name}/*\"))"),
+        VcsKind::Git => format!("{}..{head}", git::GitVcs.default_branch_commit(repo)?),
+    })
 }
 
 pub trait Vcs {

@@ -84,7 +84,7 @@ impl GitVcs {
     /// The canonical repo's default branch tip, used as the base when `Checkout::Patches` omits
     /// one. Prefers the recorded remote HEAD symref; falls back to whatever the repo currently
     /// has checked out.
-    fn default_branch_commit(&self, repo: &Path) -> Result<String> {
+    pub(crate) fn default_branch_commit(&self, repo: &Path) -> Result<String> {
         if let Ok(sym) = self.run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
             return self.run(repo, &["rev-parse", &sym]);
         }

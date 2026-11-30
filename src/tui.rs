@@ -43,6 +43,7 @@ use crate::stacks;
 use crate::state::{ReviewEntry, ReviewKey, State, Status};
 use crate::sync;
 use crate::target::{self, Action, Target};
+use crate::vcs;
 
 /// Frames for the spinner shown while a review is fetched on a background thread.
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -271,6 +272,8 @@ struct PendingRun {
     workspace: Option<PathBuf>,
     url: String,
     command: String,
+    /// The workspace's whole-stack revision range, exported as `RQ_SERIES`.
+    series: Option<String>,
     /// Appended to the status line, e.g. that the stack only partially applied.
     note: Option<String>,
 }
@@ -296,6 +299,11 @@ fn build_command(run: &PendingRun) -> (String, std::process::Command) {
     } else {
         cmd.env_remove("RQ_WORKSPACE");
     }
+    if let Some(series) = &run.series {
+        cmd.env("RQ_SERIES", series);
+    } else {
+        cmd.env_remove("RQ_SERIES");
+    }
     (run.command.clone(), cmd)
 }
 
@@ -309,6 +317,10 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
         .as_ref()
         .and_then(|st| st.get(&key).map(|e| e.url.clone()));
     let note = state.as_ref().and_then(|st| sync::partial_note(st, &key));
+    let series = workspace
+        .is_some()
+        .then(|| state.as_ref().and_then(|st| workspace_series(st, &key)))
+        .flatten();
     let Some(url) = url else {
         set_status(s, format!("`{key}` is no longer tracked"));
         return;
@@ -334,6 +346,7 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
         workspace,
         url,
         command,
+        series,
         note,
     };
     if wait {
@@ -369,6 +382,16 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
             format!("failed to launch `{label}` in {}: {e}", run.cwd.display()),
         ),
     }
+}
+
+/// `RQ_SERIES` for `key`'s workspace. A failure only costs targets that use it, so it's logged
+/// rather than blocking the launch.
+fn workspace_series(state: &State, key: &ReviewKey) -> Option<String> {
+    let id = state.get(key)?.stack_id.as_deref()?;
+    let ws = state.workspace(id)?;
+    vcs::series(ws.vcs, &ws.repo_path, id, &ws.head_id)
+        .inspect_err(|e| tracing::warn!("computing the stack range for {key}: {e:#}"))
+        .ok()
 }
 
 /// The reviews to list, plus those missing from a partially applied workspace.
@@ -1492,7 +1515,7 @@ key = "u"
 "#,
         )
         .unwrap();
-        Arc::new(target::resolve(&config.targets).unwrap())
+        Arc::new(target::resolve_with(&config.targets, false).unwrap())
     }
 
     #[tokio::test]
@@ -1606,6 +1629,7 @@ key = "u"
             workspace: Some(PathBuf::from("/tmp")),
             url: "https://example.com/D1".into(),
             command: "echo hello".into(),
+            series: Some("a..b".into()),
             note: None,
         };
         let (_, cmd) = build_command(&run);
@@ -1621,12 +1645,13 @@ key = "u"
         assert_eq!(vars["RQ_ID"], Some("D1"));
         assert_eq!(vars["RQ_URL"], Some("https://example.com/D1"));
         assert_eq!(vars["RQ_WORKSPACE"], Some("/tmp"));
+        assert_eq!(vars["RQ_SERIES"], Some("a..b"));
         run.workspace = None;
+        run.series = None;
         let (_, cmd) = build_command(&run);
-        assert!(
-            cmd.get_envs()
-                .any(|(k, v)| k == "RQ_WORKSPACE" && v.is_none())
-        );
+        for var in ["RQ_WORKSPACE", "RQ_SERIES"] {
+            assert!(cmd.get_envs().any(|(k, v)| k == var && v.is_none()));
+        }
     }
 
     #[test]
@@ -2161,7 +2186,7 @@ key = "u"
             syncing: None,
             expanded: BTreeSet::new(),
             pending_run: None,
-            targets: Arc::new(target::resolve(&BTreeMap::new()).unwrap()),
+            targets: Arc::new(target::resolve_with(&BTreeMap::new(), false).unwrap()),
             fetching: BTreeMap::new(),
         }
     }
