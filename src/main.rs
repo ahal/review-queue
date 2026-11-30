@@ -352,7 +352,8 @@ async fn list(
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    table.set_header(vec!["KEY", "TITLE", "AUTHOR", "STATUS", "PATH"]);
+    table.set_header(vec!["KEY", "TITLE", "AUTHOR", "MODIFIED", "STATUS", "PATH"]);
+    let now = chrono::Utc::now();
     for e in entries {
         let (status, path) = match state.workspace_of(e) {
             Some(ws) => (
@@ -365,6 +366,8 @@ async fn list(
             e.key.slug(),
             e.title.clone(),
             e.author.clone(),
+            e.modified
+                .map_or_else(|| "-".to_string(), |t| tui::format_age(t, now)),
             status,
             path,
         ]);

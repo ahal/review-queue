@@ -79,6 +79,9 @@ pub struct Review {
     /// carried separately in `title`). Carried into `state.json` alongside `diff_stat` so the TUI
     /// can show it with no network calls of its own.
     pub description: Option<String>,
+    /// When the review was last modified at its source (any activity: a new diff/push, comments,
+    /// reviewer changes). `None` if the source didn't report it.
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
     /// This review's ancestors within its stack, bottom-most first, excluding itself and any
     /// already-landed ones (those are part of the base). Empty for a review that isn't stacked.
     pub ancestors: Vec<ReviewKey>,

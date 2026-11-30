@@ -97,6 +97,7 @@ mod tests {
             ancestors: ancestors.iter().map(|a| k(a)).collect(),
             diff_stat: None,
             description: None,
+            modified: None,
         }
     }
 

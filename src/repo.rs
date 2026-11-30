@@ -709,6 +709,7 @@ mod tests {
             ancestors: Vec::new(),
             diff_stat: None,
             description: None,
+            modified: None,
         }
     }
 

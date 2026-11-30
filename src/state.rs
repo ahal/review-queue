@@ -123,6 +123,10 @@ pub struct ReviewEntry {
     /// for entries synced before this was tracked, or if the source has none.
     #[serde(default)]
     pub description: Option<String>,
+    /// When the review was last modified at its source, as of `last_synced`. `None` for entries
+    /// synced before this was tracked, or if the source didn't report it.
+    #[serde(default)]
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -309,6 +313,7 @@ mod tests {
             ancestors: Vec::new(),
             diff_stat: None,
             description: None,
+            modified: None,
         }
     }
 

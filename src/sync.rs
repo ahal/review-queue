@@ -317,6 +317,7 @@ fn record_review(review: &Review, state: &mut State, report: &mut SyncReport) {
                 ancestors: Vec::new(),
                 diff_stat: None,
                 description: None,
+                modified: None,
             }
         }
     };
@@ -331,6 +332,7 @@ fn record_review(review: &Review, state: &mut State, report: &mut SyncReport) {
     entry.resolved = false;
     entry.diff_stat = review.diff_stat.clone();
     entry.description = review.description.clone();
+    entry.modified = review.modified;
     entry.last_synced = chrono::Utc::now();
     state.insert(entry);
 }
@@ -401,6 +403,7 @@ fn review_from_entry(entry: &ReviewEntry) -> Review {
         kind: entry.kind.clone(),
         diff_stat: entry.diff_stat.clone(),
         description: entry.description.clone(),
+        modified: entry.modified,
         ancestors: entry.ancestors.clone(),
     }
 }
@@ -1771,6 +1774,7 @@ mod tests {
             ancestors: Vec::new(),
             diff_stat: None,
             description: None,
+            modified: None,
         });
         state.save(&paths.state_file()).unwrap();
 
@@ -1855,6 +1859,7 @@ mod tests {
                 kind: crate::source::ReviewKind::Direct,
                 diff_stat: None,
                 description: None,
+                modified: None,
                 ancestors: ancestors
                     .iter()
                     .map(|a| ReviewKey::new("stk", format!("D{a}")))

@@ -671,6 +671,10 @@ impl ReviewSource for MozPhabSource {
                 kind: kind.clone(),
                 diff_stat: diff_stats.get(&rev.id).cloned(),
                 description: rev.fields.summary.clone(),
+                modified: rev
+                    .fields
+                    .date_modified
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0)),
                 ancestors,
             });
         }
@@ -1651,6 +1655,7 @@ mod tests {
             kind: ReviewKind::Direct,
             diff_stat: None,
             description: None,
+            modified: None,
             ancestors: Vec::new(),
         };
         let checkout = src.checkout_spec(&review, canon.path()).await.unwrap();
@@ -1716,6 +1721,7 @@ mod tests {
             kind: ReviewKind::Direct,
             diff_stat: None,
             description: None,
+            modified: None,
             ancestors: Vec::new(),
         };
         let err = src.checkout_spec(&review, canon.path()).await.unwrap_err();

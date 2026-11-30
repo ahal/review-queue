@@ -439,6 +439,33 @@ fn truncate(s: &str, width: usize) -> String {
     }
 }
 
+/// Width of the last-modified column (`59m`, `23h`, `11mo`, ...).
+const AGE_W: usize = 4;
+
+/// How long ago `then` was, as a compact age: `now`, `5m`, `3h`, `2d`, `6w`, `4mo`, `2y`.
+pub fn format_age(
+    then: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let secs = (now - then).num_seconds().max(0);
+    let (mins, hours, days) = (secs / 60, secs / 3600, secs / 86400);
+    if mins < 1 {
+        "now".to_string()
+    } else if hours < 1 {
+        format!("{mins}m")
+    } else if days < 1 {
+        format!("{hours}h")
+    } else if days < 14 {
+        format!("{days}d")
+    } else if days < 60 {
+        format!("{}w", days / 7)
+    } else if days < 365 {
+        format!("{}mo", days / 30)
+    } else {
+        format!("{}y", days / 365)
+    }
+}
+
 /// Columns a connector takes after the id: a space and the glyph.
 const LINK_W: usize = 2;
 
@@ -510,6 +537,11 @@ fn row_label(
     out.append_plain(" ".repeat(pad));
     out.append_plain("  ");
     out.append_plain(truncate(&e.author, author_w));
+    out.append_plain("  ");
+    let age = e
+        .modified
+        .map_or_else(|| "-".to_string(), |t| format_age(t, chrono::Utc::now()));
+    out.append_styled(format!("{age:>AGE_W$}"), Effect::Dim);
     out.append_plain("  ");
     out.append_plain(&e.title);
     out
@@ -1445,6 +1477,7 @@ mod tests {
             ancestors: Vec::new(),
             diff_stat: diff_stat.map(String::from),
             description: None,
+            modified: None,
         }
     }
 
@@ -1872,6 +1905,38 @@ key = "u"
                 .count(),
             30
         );
+    }
+
+    #[test]
+    fn ages_are_compact_and_fit_the_column() {
+        let now = chrono::Utc::now();
+        let ago = |secs: i64| format_age(now - chrono::Duration::seconds(secs), now);
+        assert_eq!(ago(10), "now");
+        assert_eq!(ago(5 * 60), "5m");
+        assert_eq!(ago(3 * 3600), "3h");
+        assert_eq!(ago(2 * 86400), "2d");
+        assert_eq!(ago(20 * 86400), "2w");
+        assert_eq!(ago(359 * 86400), "11mo");
+        assert_eq!(ago(800 * 86400), "2y");
+        // Clock skew putting `then` in the future shouldn't render a negative age.
+        assert_eq!(ago(-30), "now");
+        for secs in [59, 3599, 86399, 13 * 86400, 59 * 86400, 364 * 86400] {
+            assert!(ago(secs).chars().count() <= AGE_W, "{}", ago(secs));
+        }
+    }
+
+    #[test]
+    fn a_row_shows_how_long_ago_the_review_was_modified() {
+        let mut e = entry("D1", None);
+        let unknown = row_label(&e, 5, 6, false, None, None, false)
+            .source()
+            .to_string();
+        e.modified = Some(chrono::Utc::now() - chrono::Duration::hours(3));
+        let known = row_label(&e, 5, 6, false, None, None, false)
+            .source()
+            .to_string();
+        assert!(unknown.contains("   -  Fix the thing"), "{unknown}");
+        assert!(known.contains("  3h  Fix the thing"), "{known}");
     }
 
     #[test]

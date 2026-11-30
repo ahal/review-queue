@@ -168,6 +168,7 @@ impl GithubSource {
             kind: ReviewKind::Direct,
             diff_stat: Some(diff_stat),
             description: pr.body.clone(),
+            modified: pr.updated_at,
             ancestors: Vec::new(),
         })
     }
@@ -423,6 +424,8 @@ struct PullRequest {
     #[serde(default)]
     body: Option<String>,
     user: GhUser,
+    #[serde(default)]
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
     head: PrSide,
     base: PrSide,
     /// Only present on the single-PR fetch (`GET .../pulls/{number}`), not the search results -
@@ -733,6 +736,7 @@ mod tests {
             kind: ReviewKind::Direct,
             diff_stat: None,
             description: None,
+            modified: None,
             ancestors: Vec::new(),
         };
         let checkout = src
@@ -784,6 +788,7 @@ mod tests {
             kind: ReviewKind::Direct,
             diff_stat: None,
             description: None,
+            modified: None,
             ancestors: Vec::new(),
         };
         let Checkout::Ref { fork, .. } = src
@@ -824,6 +829,7 @@ mod tests {
             kind: ReviewKind::Direct,
             diff_stat: None,
             description: None,
+            modified: None,
             ancestors: Vec::new(),
         };
         let Checkout::Ref { fork, .. } = src
