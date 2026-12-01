@@ -470,6 +470,23 @@ impl Vcs for JjVcs {
     }
 
     fn position(&self, ws: &Path, commit: &str) -> Result<()> {
+        // Already on top of `commit`: leave @ (and any edits in it) alone. Ignoring the working
+        // copy skips a snapshot of the whole tree, which `new` would take anyway if we moved.
+        let parents = self.run(
+            ws,
+            &[
+                "log",
+                "--ignore-working-copy",
+                "-r",
+                "@",
+                "--no-graph",
+                "-T",
+                "parents.map(|c| c.commit_id()).join(\",\")",
+            ],
+        );
+        if parents.is_ok_and(|p| p == commit) {
+            return Ok(());
+        }
         // `new`, not `edit`: editing a mid-stack commit would rewrite it and everything above.
         self.run(ws, &["new", commit])
             .with_context(|| format!("moving to {commit} in {}", ws.display()))?;
@@ -945,6 +962,19 @@ mod tests {
 
         vcs.position(&ws, &tip).unwrap();
         assert!(ws.join("b.txt").exists());
+
+        // Re-positioning where it already is leaves @ and its edits alone.
+        std::fs::write(ws.join("b.txt"), "edited\n").unwrap();
+        let before = jj_out(&ws, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+        vcs.position(&ws, &tip).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("b.txt")).unwrap(),
+            "edited\n"
+        );
+        assert_eq!(
+            jj_out(&ws, &["log", "-r", "@", "--no-graph", "-T", "change_id"]),
+            before
+        );
     }
 
     #[test]

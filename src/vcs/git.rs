@@ -308,6 +308,14 @@ impl Vcs for GitVcs {
     }
 
     fn position(&self, ws: &Path, commit: &str) -> Result<()> {
+        // Every open positions the workspace, and a forced checkout stats the whole tree (seconds
+        // on a large repo) even when nothing moves. Staying put also keeps any edits.
+        if self
+            .run(ws, &["rev-parse", "HEAD"])
+            .is_ok_and(|head| head == commit)
+        {
+            return Ok(());
+        }
         self.force_checkout(ws, commit)
     }
 
@@ -562,6 +570,14 @@ mod tests {
 
         vcs.position(&ws, &tip).unwrap();
         assert!(ws.join("b.txt").exists());
+
+        // Re-positioning where it already is leaves edits alone.
+        std::fs::write(ws.join("b.txt"), "edited\n").unwrap();
+        vcs.position(&ws, &tip).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("b.txt")).unwrap(),
+            "edited\n"
+        );
     }
 
     /// A patch that adds `partial.txt` but then fails on `README.md`, whose line it expects
