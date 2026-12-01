@@ -2349,7 +2349,10 @@ mod tests {
 
         assert!(ws_path.join("D1.txt").exists());
         assert!(!ws_path.join("D2.txt").exists(), "must move to D1");
-        assert!(!ws_path.join("scratch.txt").exists());
+        assert!(
+            ws_path.join("scratch.txt").exists(),
+            "untracked files are the user's and survive a move"
+        );
     }
 
     #[tokio::test]

@@ -8,8 +8,8 @@
 //!   Every `add_workspace`/`update_workspace` call pins its resulting head under
 //!   `refs/review-queue/<name>/<version>` (`git update-ref`, never overwritten), so a prior
 //!   version stays reachable once a later call moves the workspace on.
-//! - `position`: `git checkout --force --detach <commit>` and `git clean`, to sit on one patch
-//!   of a stack.
+//! - `position`: `git checkout --force --detach <commit>`, to sit on one patch of a stack.
+//!   Untracked files are left alone; a no-op if HEAD is already there.
 //! - `remove_workspace`: `git worktree remove --force`, plus every `refs/review-queue/<name>/*`
 //!   ref.
 //!
@@ -316,7 +316,11 @@ impl Vcs for GitVcs {
         {
             return Ok(());
         }
-        self.force_checkout(ws, commit)
+        // No `git clean`: it walks the whole tree too (another ~3s on mozilla-firefox), and
+        // untracked files are the user's, not part of any patch. Rebuilds still clean.
+        self.run(ws, &["checkout", "-q", "--force", "--detach", commit])
+            .with_context(|| format!("moving to {commit} in {}", ws.display()))?;
+        Ok(())
     }
 
     fn commits(&self, ws: &Path, tip: &str, limit: usize) -> Result<Vec<(String, String)>> {
@@ -721,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn position_discards_local_changes() {
+    fn position_discards_tracked_changes_but_keeps_untracked_files() {
         let f = fixture();
         let checkout = Checkout::Patches {
             base: Some(f.base.clone()),
@@ -742,8 +746,14 @@ mod tests {
         vcs.position(&ws, &commits[1].0).unwrap();
 
         assert!(!ws.join("b.txt").exists());
-        assert!(!ws.join("untracked.txt").exists());
-        assert!(vcs.run(&ws, &["status", "--porcelain"]).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(ws.join("untracked.txt")).unwrap(),
+            "oops\n"
+        );
+        assert_eq!(
+            vcs.run(&ws, &["status", "--porcelain"]).unwrap(),
+            "?? untracked.txt"
+        );
     }
 
     #[test]
