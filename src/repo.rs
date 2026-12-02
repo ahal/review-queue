@@ -10,13 +10,14 @@
 //! (always plain git - only a discovered checkout can be jj) or hand back `NeedsClone` for the
 //! caller to ask about first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, VcsKind};
+use crate::lock::LockGuard;
 use crate::paths::Paths;
 use crate::source::RepoRef;
 use crate::state::State;
@@ -110,6 +111,9 @@ pub fn tool_managed_paths(paths: &Paths) -> Result<Vec<PathBuf>> {
 const RESCAN_THROTTLE: chrono::Duration = chrono::Duration::seconds(60);
 
 pub struct RepoStore {
+    paths: Paths,
+    added: BTreeMap<String, RegistryEntry>,
+    removed: BTreeSet<String>,
     registry_path: PathBuf,
     registry: Registry,
     repos_dir: PathBuf,
@@ -122,6 +126,9 @@ impl RepoStore {
     pub fn load(paths: &Paths, config: &Config) -> Result<Self> {
         let workdir_cache_path = paths.workdir_cache_file();
         Ok(Self {
+            paths: paths.clone(),
+            added: BTreeMap::new(),
+            removed: BTreeSet::new(),
             registry_path: paths.repos_file(),
             registry: Registry::load(&paths.repos_file())?,
             repos_dir: paths.repos_dir(),
@@ -192,6 +199,9 @@ impl RepoStore {
                 created: chrono::Utc::now(),
             },
         );
+        self.added
+            .insert(name.clone(), self.registry.repos[&name].clone());
+        self.removed.remove(&name);
         Ok(CanonicalRepo {
             path: dest,
             vcs: VcsKind::Git,
@@ -246,13 +256,22 @@ impl RepoStore {
             scanned_at: chrono::Utc::now(),
             repos,
         };
-        cache.save(&self.workdir_cache_path)?;
+        {
+            let _guard = LockGuard::state(&self.paths)?;
+            cache.save(&self.workdir_cache_path)?;
+        }
         self.workdir_cache = Some(cache);
         Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
-        self.registry.save(&self.registry_path)
+        let _guard = LockGuard::state(&self.paths)?;
+        let mut registry = Registry::load(&self.registry_path)?;
+        for name in &self.removed {
+            registry.repos.remove(name);
+        }
+        registry.repos.extend(self.added.clone());
+        registry.save(&self.registry_path)
     }
 
     /// Every canonical repo (discovered and tool-managed), with how many tracked workspaces
@@ -315,6 +334,8 @@ impl RepoStore {
         std::fs::remove_dir_all(&entry.path)
             .with_context(|| format!("removing {}", entry.path.display()))?;
         self.registry.repos.remove(&normalized);
+        self.added.remove(&normalized);
+        self.removed.insert(normalized);
         Ok(())
     }
 }
@@ -392,6 +413,27 @@ mod tests {
     use crate::workdir::DiscoveredRepo;
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[test]
+    fn saves_merge_entries_added_by_independent_stores() {
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        let mut first = RepoStore::load(&paths, &Config::default()).unwrap();
+        let mut second = RepoStore::load(&paths, &Config::default()).unwrap();
+        for (store, url) in [
+            (&mut first, "https://example.com/a"),
+            (&mut second, "https://example.com/b"),
+        ] {
+            // An interrupted clone is enough to exercise registration without using the network.
+            std::fs::create_dir_all(paths.repo_dir(&normalize_url(url))).unwrap();
+            store.resolve(&repo_ref(&[url]), OnMissing::Clone).unwrap();
+        }
+        first.save().unwrap();
+        second.save().unwrap();
+        let registry = Registry::load(&paths.repos_file()).unwrap();
+        assert!(registry.repos.contains_key("example.com/a"));
+        assert!(registry.repos.contains_key("example.com/b"));
+    }
 
     #[test]
     fn normalizes_equivalent_github_urls() {

@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::config::VcsKind;
+use crate::lock::LockGuard;
+use crate::paths::Paths;
 use crate::source::{RepoRef, ReviewKind};
 
 /// `{source}/{id}`, e.g. `phab/D12345` or `gh/mozilla/taskgraph/123`. `source` is the configured
@@ -137,6 +139,16 @@ pub struct State {
 }
 
 impl State {
+    /// Reload and change state under its lock. The closure must only mutate memory: acquiring
+    /// locks or doing network/VCS work here would block all writers and can deadlock.
+    pub fn update<T>(paths: &Paths, f: impl FnOnce(&mut Self) -> T) -> Result<(T, Self)> {
+        let _guard = LockGuard::state(paths)?;
+        let mut state = Self::load(&paths.state_file())?;
+        let result = f(&mut state);
+        state.save(&paths.state_file())?;
+        Ok((result, state))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -315,6 +327,29 @@ mod tests {
             description: None,
             modified: None,
         }
+    }
+
+    #[test]
+    fn transactions_reload_and_preserve_other_writers() {
+        let dir = tempdir().unwrap();
+        let paths = Paths::discover()
+            .unwrap()
+            .with_overrides(Some(dir.path().into()));
+        let workers: Vec<_> = ["D1", "D2"]
+            .into_iter()
+            .map(|id| {
+                let paths = paths.clone();
+                std::thread::spawn(move || {
+                    State::update(&paths, |state| state.insert(sample_entry(id))).unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let (count, fresh) = State::update(&paths, |state| state.iter().count()).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fresh.iter().count(), 2);
     }
 
     #[test]

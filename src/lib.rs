@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod lock;
 pub mod paths;
 pub mod repo;
 pub mod source;
