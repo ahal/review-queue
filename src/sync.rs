@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{Config, VcsKind};
+use crate::lock::LockGuard;
 use crate::paths::Paths;
 use crate::repo::{self, NeedsClone, OnMissing, RepoStore};
 use crate::source::{Lifecycle, RateLimited, Review, ReviewSource};
@@ -77,6 +78,21 @@ fn vcs_for(kind: VcsKind) -> Box<dyn Vcs> {
         VcsKind::Git => Box::new(GitVcs),
         VcsKind::Jj => Box::new(JjVcs),
     }
+}
+
+/// Apply an in-memory change to the latest disk state, or just the local dry-run snapshot.
+fn commit<T>(
+    paths: &Paths,
+    local: &mut State,
+    dry_run: bool,
+    f: impl FnOnce(&mut State) -> T,
+) -> Result<T> {
+    if dry_run {
+        return Ok(f(local));
+    }
+    let (result, fresh) = State::update(paths, f)?;
+    *local = fresh;
+    Ok(result)
 }
 
 pub async fn sync(
@@ -120,10 +136,12 @@ pub async fn sync(
                 continue;
             }
         };
-        for review in queue.reviews {
-            seen.insert(review.key.clone());
-            record_review(&review, &mut state, &mut report);
-        }
+        commit(paths, &mut state, dry_run, |state| {
+            for review in queue.reviews {
+                seen.insert(review.key.clone());
+                record_review(&review, state, &mut report);
+            }
+        })?;
         // Still in the queue, just not fetchable right now: leave its state as it was rather
         // than treating it as having left the queue.
         for (key, err) in queue.errors {
@@ -178,17 +196,20 @@ pub async fn sync(
                 continue;
             }
         };
-        for (id, lifecycle) in statuses {
-            let key = ReviewKey::new(source_name.clone(), id);
-            match lifecycle {
-                Ok(lifecycle) => handle_out_of_queue(&key, lifecycle, &mut state, &mut report),
-                Err(err) => report.errors.push((key, err)),
+        commit(paths, &mut state, dry_run, |state| {
+            for (id, lifecycle) in statuses {
+                let key = ReviewKey::new(source_name.clone(), id);
+                match lifecycle {
+                    Ok(lifecycle) => handle_out_of_queue(&key, lifecycle, state, &mut report),
+                    Err(err) => report.errors.push((key, err)),
+                }
             }
-        }
+        })?;
     }
 
     tracing::info!("reconciling workspaces");
     reconcile_workspaces(
+        paths,
         sources,
         only_source,
         &mut rate_limited,
@@ -196,7 +217,7 @@ pub async fn sync(
         dry_run,
         &mut report,
     )
-    .await;
+    .await?;
     tracing::info!("checking for leftover workspaces");
     prune_orphans(
         paths,
@@ -205,12 +226,9 @@ pub async fn sync(
         only_source,
         dry_run,
         &mut report,
-    );
+    )?;
     report.missing_stacks = missing_stacks(&state);
 
-    if !dry_run {
-        state.save(&paths.state_file())?;
-    }
     Ok(report)
 }
 
@@ -250,8 +268,7 @@ fn missing_stacks(state: &State) -> Vec<ReviewKey> {
         .collect()
 }
 
-/// Create a workspace for each of `report.missing_stacks` after `sync` has saved state. The caller
-/// must keep holding the sync lock: `fetch_local` loads and saves state independently.
+/// Create a workspace for each of `report.missing_stacks` after `sync` has committed its changes.
 pub async fn auto_workspace(
     sources: &[Box<dyn ReviewSource>],
     paths: &Paths,
@@ -411,24 +428,42 @@ fn review_from_entry(entry: &ReviewEntry) -> Review {
 /// Bring each existing workspace in line with its stack: rebuild it if the stack's tip or tip
 /// version changed, remove it once every review in it has resolved. See the module docs.
 async fn reconcile_workspaces(
+    paths: &Paths,
     sources: &[Box<dyn ReviewSource>],
     only_source: Option<&str>,
     rate_limited: &mut BTreeSet<String>,
     state: &mut State,
     dry_run: bool,
     report: &mut SyncReport,
-) {
-    let stacks = stacks::group(state.iter());
-    attach_stack_ids(state, &stacks);
+) -> Result<()> {
+    commit(paths, state, dry_run, |state| {
+        let stacks = stacks::group(state.iter());
+        attach_stack_ids(state, &stacks);
+    })?;
 
     let ids: Vec<String> = state.workspaces().map(|(id, _)| id.clone()).collect();
     for id in ids {
+        let Some(snapshot) = state.workspace(&id).cloned() else {
+            continue;
+        };
+        if only_source.is_some_and(|o| o != snapshot.tip.source) {
+            continue;
+        }
+        let _repo = LockGuard::repo(paths, &snapshot.repo_path)?;
+        let _workspace = LockGuard::workspace(paths, &id)?;
+        if !dry_run {
+            *state = State::load(&paths.state_file())?;
+        }
         let Some(mut ws) = state.workspace(&id).cloned() else {
             continue;
         };
         if only_source.is_some_and(|o| o != ws.tip.source) {
             continue;
         }
+        if ws.repo_path != snapshot.repo_path {
+            continue;
+        }
+        let stacks = stacks::group(state.iter());
         let members = state.members_of(&id);
         let live: Vec<&ReviewKey> = members
             .iter()
@@ -437,7 +472,7 @@ async fn reconcile_workspaces(
 
         if live.is_empty() {
             tracing::info!("removing workspace for resolved stack {id}");
-            remove_finished_workspace(&id, &ws, &members, state, dry_run, report);
+            remove_finished_workspace(paths, &id, &ws, &members, state, dry_run, report)?;
             continue;
         }
 
@@ -445,7 +480,9 @@ async fn reconcile_workspaces(
         if !ws.workspace_path.is_dir() {
             if !dry_run {
                 let _ = vcs_for(ws.vcs).remove_workspace(&ws.repo_path, &ws.workspace_path, &id);
-                state.remove_workspace(&id);
+                commit(paths, state, false, |state| {
+                    state.remove_workspace(&id);
+                })?;
             }
             continue;
         }
@@ -510,7 +547,7 @@ async fn reconcile_workspaces(
                 ws.version = tip.version.clone();
                 ws.status = Status::Ready;
                 ws.unapplied.clear();
-                state.insert_workspace(id, ws);
+                commit_workspace(paths, state, &id, ws)?;
                 report.updated.push(tip.key.clone());
             }
             Err(e) => match e.downcast::<PartialApply>() {
@@ -527,29 +564,40 @@ async fn reconcile_workspaces(
                     ws.version = tip.version.clone();
                     ws.status = Status::Partial;
                     let note = partial_note_for(&ws);
-                    state.insert_workspace(id, ws);
+                    commit_workspace(paths, state, &id, ws)?;
                     report.flagged.push((tip.key.clone(), note));
                 }
                 Err(e) => {
                     ws.status = Status::ApplyFailed;
-                    state.insert_workspace(id, ws);
+                    commit_workspace(paths, state, &id, ws)?;
                     report.errors.push((tip.key.clone(), e.to_string()));
                 }
             },
         }
     }
+    Ok(())
+}
+
+/// A concurrent deletion must not be undone by publishing a completed rebuild.
+fn commit_workspace(paths: &Paths, state: &mut State, id: &str, ws: Workspace) -> Result<()> {
+    commit(paths, state, false, |state| {
+        if state.workspace(id).is_some() {
+            state.insert_workspace(id.to_string(), ws);
+        }
+    })
 }
 
 /// Every review in this workspace has resolved (or none remain): remove the workspace and its
 /// reviews.
 fn remove_finished_workspace(
+    paths: &Paths,
     id: &str,
     ws: &Workspace,
     members: &[ReviewKey],
     state: &mut State,
     dry_run: bool,
     report: &mut SyncReport,
-) {
+) -> Result<()> {
     let vcs = vcs_for(ws.vcs);
     if !dry_run {
         // Even when the directory is already gone, the parent repo still has the workspace
@@ -565,14 +613,20 @@ fn remove_finished_workspace(
                 ws.tip.clone(),
                 format!("removing {}: {e}", ws.workspace_path.display()),
             ));
-            return;
+            return Ok(());
         }
-        state.remove_workspace(id);
-        for key in members {
-            state.remove(key);
-        }
+        remove_empty_parents(&ws.workspace_path, &paths.workspaces_dir());
+        commit(paths, state, false, |state| {
+            state.remove_workspace(id);
+            for key in members {
+                if state.get(key).is_some_and(|e| e.resolved) {
+                    state.remove(key);
+                }
+            }
+        })?;
     }
     report.removed.extend(members.iter().cloned());
+    Ok(())
 }
 
 /// Which backend made the workspace or repo at `dir`, if it's one at all. jj is checked first,
@@ -616,6 +670,7 @@ fn workspace_dirs(root: &Path) -> Vec<PathBuf> {
 /// Delete every directory under `root` left with nothing in it (`root` itself excepted), such
 /// as the owner/repo directories of removed workspaces. Never descends into a workspace.
 /// Returns whether `root` ended up empty.
+#[cfg(test)]
 fn remove_empty_dirs(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -701,7 +756,7 @@ fn prune_orphans(
     only_source: Option<&str>,
     dry_run: bool,
     report: &mut SyncReport,
-) {
+) -> Result<()> {
     let known_ids: BTreeSet<&str> = state.workspaces().map(|(id, _)| id.as_str()).collect();
     let known_paths: BTreeSet<PathBuf> = state
         .workspaces()
@@ -727,6 +782,11 @@ fn prune_orphans(
         {
             continue;
         }
+        // Do not inspect a half-created workspace before its creator has recorded it.
+        let Some(probe) = LockGuard::try_workspace(paths, &slug)? else {
+            continue;
+        };
+        drop(probe);
         let label = format!("{slug} ({})", dir.display());
         handled.insert(normalized(&dir));
         handled_names.insert(slug.clone());
@@ -745,6 +805,13 @@ fn prune_orphans(
         };
         let repo_kind = vcs_of_dir(&repo).unwrap_or(kind);
         repos.entry(repo.clone()).or_insert(repo_kind);
+        let _repo = LockGuard::repo(paths, &repo)?;
+        let Some(_workspace) = LockGuard::try_workspace(paths, &slug)? else {
+            continue;
+        };
+        if orphan_is_known(paths, state, dry_run, &slug, &dir)? {
+            continue;
+        }
         remove_orphan(
             vcs_for(repo_kind).as_ref(),
             &repo,
@@ -754,9 +821,13 @@ fn prune_orphans(
             dry_run,
             report,
         );
+        if !dry_run {
+            remove_empty_parents(&dir, &paths.workspaces_dir());
+        }
     }
 
     for (repo, kind) in repos {
+        let _repo = LockGuard::repo(paths, &repo)?;
         let vcs = vcs_for(kind);
         let residue = match vcs.residue(&repo) {
             Ok(residue) => residue,
@@ -780,6 +851,12 @@ fn prune_orphans(
             {
                 continue;
             }
+            let Some(_workspace) = LockGuard::try_workspace(paths, &slug)? else {
+                continue;
+            };
+            if orphan_is_known(paths, state, dry_run, &slug, &root)? {
+                continue;
+            }
             handled.insert(norm);
             handled_names.insert(slug.clone());
             let label = format!(
@@ -788,6 +865,9 @@ fn prune_orphans(
                 repo.display()
             );
             remove_orphan(vcs.as_ref(), &repo, &root, &slug, label, dry_run, report);
+            if !dry_run {
+                remove_empty_parents(&root, &paths.workspaces_dir());
+            }
         }
         for name in residue.pins {
             if known_ids.contains(name.as_str())
@@ -801,14 +881,42 @@ fn prune_orphans(
             if ws.exists() {
                 continue;
             }
+            let Some(_workspace) = LockGuard::try_workspace(paths, &name)? else {
+                continue;
+            };
+            if orphan_is_known(paths, state, dry_run, &name, &ws)? {
+                continue;
+            }
             let label = format!("{name} (pins in {})", repo.display());
             remove_orphan(vcs.as_ref(), &repo, &ws, &name, label, dry_run, report);
+            if !dry_run {
+                remove_empty_parents(&ws, &paths.workspaces_dir());
+            }
         }
     }
 
-    if !dry_run {
-        remove_empty_dirs(&paths.workspaces_dir());
-    }
+    Ok(())
+}
+
+/// A creator may have published state since the prune snapshot was taken.
+fn orphan_is_known(
+    paths: &Paths,
+    snapshot: &State,
+    dry_run: bool,
+    id: &str,
+    path: &Path,
+) -> Result<bool> {
+    let fresh;
+    let state = if dry_run {
+        snapshot
+    } else {
+        fresh = State::load(&paths.state_file())?;
+        &fresh
+    };
+    Ok(state.workspace(id).is_some()
+        || state
+            .workspaces()
+            .any(|(_, ws)| normalized(&ws.workspace_path) == normalized(path)))
 }
 
 /// Resolve a canonical repo (asking before cloning one, unless `on_missing` says otherwise) and
@@ -830,110 +938,152 @@ pub async fn fetch_local(
     on_missing: OnMissing,
 ) -> Result<std::path::PathBuf> {
     paths.ensure_dirs()?;
-    let mut state = State::load(&paths.state_file())?;
+    let source = sources
+        .iter()
+        .find(|s| s.name() == key.source)
+        .with_context(|| format!("no configured source named `{}`", key.source))?;
+
+    loop {
+        let mut state = State::load(&paths.state_file())?;
+        let (_, _, stack_id) = fetch_context(&mut state, key)?;
+        {
+            // Positioning only touches this worktree; unrelated canonical-repo work can proceed.
+            let _workspace = LockGuard::workspace(paths, &stack_id)?;
+            state = State::load(&paths.state_file())?;
+            let (_, _, fresh_id) = fetch_context(&mut state, key)?;
+            if fresh_id != stack_id {
+                continue;
+            }
+            if let Some(ws) = state.workspace(&stack_id).cloned()
+                && ws.status != Status::ApplyFailed
+                && ws.workspace_path.is_dir()
+            {
+                position_at(source.as_ref(), &ws, key);
+                commit(paths, &mut state, false, |state| {
+                    let stacks = stacks::group(state.iter());
+                    attach_stack_ids(state, &stacks);
+                })?;
+                return Ok(ws.workspace_path);
+            }
+        }
+
+        let (entry, stack, _) = fetch_context(&mut state, key)?;
+        let tip = state.get(&stack.tip).cloned().unwrap_or(entry);
+        let mut repo_store = RepoStore::load(paths, config)?;
+        // A failed workspace must be removed through the repo that registered it, even if a
+        // workdir rescan would now resolve its URL to a different checkout.
+        let canon = if let Some(ws) = state.workspace(&stack_id) {
+            repo::CanonicalRepo {
+                path: ws.repo_path.clone(),
+                vcs: ws.vcs,
+                name: String::new(),
+            }
+        } else {
+            repo_store.resolve(&tip.repo, on_missing)?
+        };
+        let _repo = LockGuard::repo(paths, &canon.path)?;
+        let _workspace = LockGuard::workspace(paths, &stack_id)?;
+        state = State::load(&paths.state_file())?;
+        let (entry, stack, fresh_id) = fetch_context(&mut state, key)?;
+        if fresh_id != stack_id {
+            continue;
+        }
+        if let Some(ws) = state.workspace(&stack_id).cloned() {
+            if ws.repo_path != canon.path {
+                continue;
+            }
+            if ws.status != Status::ApplyFailed && ws.workspace_path.is_dir() {
+                position_at(source.as_ref(), &ws, key);
+                commit(paths, &mut state, false, |state| {
+                    let stacks = stacks::group(state.iter());
+                    attach_stack_ids(state, &stacks);
+                })?;
+                repo_store.save()?;
+                return Ok(ws.workspace_path);
+            }
+            let _ = vcs_for(ws.vcs).remove_workspace(&ws.repo_path, &ws.workspace_path, &stack_id);
+            let _ = std::fs::remove_dir_all(&ws.workspace_path);
+        }
+        let tip = state.get(&stack.tip).cloned().unwrap_or(entry);
+        let tip_source = sources
+            .iter()
+            .find(|s| s.name() == tip.key.source)
+            .with_context(|| format!("no configured source named `{}`", tip.key.source))?;
+        let review = review_from_entry(&tip);
+        let checkout = tip_source.checkout_spec(&review, &canon.path).await?;
+        let vcs = vcs_for(canon.vcs);
+        let ws_path = paths.workspace_dir(&stack_id);
+        if let Some(parent) = ws_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let outcome =
+            vcs.add_workspace(&canon.path, &ws_path, &checkout, &stack_id, &review.version);
+        let (status, head_id, unapplied) = match &outcome {
+            Ok(head) => (Status::Ready, head.clone(), Vec::new()),
+            Err(e) if let Some(partial) = e.downcast_ref::<PartialApply>() => (
+                Status::Partial,
+                partial.head.clone(),
+                unapplied_members(
+                    source.as_ref(),
+                    vcs.as_ref(),
+                    &ws_path,
+                    &partial.head,
+                    &stack.members,
+                ),
+            ),
+            // Keep a failed workspace available for inspection and a later retry.
+            Err(_) => (Status::ApplyFailed, String::new(), Vec::new()),
+        };
+        let ws = Workspace {
+            repo_path: canon.path.clone(),
+            vcs: canon.vcs,
+            workspace_path: ws_path.clone(),
+            head_id,
+            status,
+            tip: tip.key.clone(),
+            version: tip.version.clone(),
+            unapplied,
+        };
+        if status != Status::ApplyFailed {
+            position_at(source.as_ref(), &ws, key);
+        }
+        commit(paths, &mut state, false, |state| {
+            state.insert_workspace(stack_id.clone(), ws);
+            for member in &stack.members {
+                if let Some(mut e) = state.get(member).cloned() {
+                    e.stack_id = Some(stack_id.clone());
+                    e.workspace_dismissed = false;
+                    state.insert(e);
+                }
+            }
+        })?;
+        repo_store.save()?;
+        return match outcome {
+            Err(e) if status == Status::ApplyFailed => Err(e),
+            _ => Ok(ws_path),
+        };
+    }
+}
+
+/// Derive the lock identity again after waiting: another writer may have joined this stack.
+fn fetch_context(state: &mut State, key: &ReviewKey) -> Result<(ReviewEntry, Stack, String)> {
     let entry = state
         .get(key)
         .cloned()
         .with_context(|| format!("`{key}` isn't tracked; run `rq sync` first"))?;
-
     let stacks = stacks::group(state.iter());
-    attach_stack_ids(&mut state, &stacks);
+    attach_stack_ids(state, &stacks);
     let stack = stacks::stack_containing(&stacks, key)
         .cloned()
         .unwrap_or_else(|| Stack {
             tip: key.clone(),
             members: vec![key.clone()],
         });
-    let stack_id = state
+    let id = state
         .get(key)
         .and_then(|e| e.stack_id.clone())
         .unwrap_or_else(|| stack.members[0].slug());
-
-    let source = sources
-        .iter()
-        .find(|s| s.name() == key.source)
-        .with_context(|| format!("no configured source named `{}`", key.source))?;
-
-    if let Some(ws) = state.workspace(&stack_id).cloned() {
-        if ws.status != Status::ApplyFailed && ws.workspace_path.is_dir() {
-            position_at(source.as_ref(), &ws, key);
-            state.save(&paths.state_file())?;
-            return Ok(ws.workspace_path);
-        }
-        // Retry instead of handing back the broken path: best-effort clean up whatever the
-        // failed attempt left registered/on-disk first, since re-adding a workspace at the same
-        // name/path would otherwise fail again for that reason alone.
-        let stale_vcs = vcs_for(ws.vcs);
-        let _ = stale_vcs.remove_workspace(&ws.repo_path, &ws.workspace_path, &stack_id);
-        let _ = std::fs::remove_dir_all(&ws.workspace_path);
-        state.remove_workspace(&stack_id);
-    }
-
-    let tip = state
-        .get(&stack.tip)
-        .cloned()
-        .unwrap_or_else(|| entry.clone());
-    let tip_source = sources
-        .iter()
-        .find(|s| s.name() == tip.key.source)
-        .with_context(|| format!("no configured source named `{}`", tip.key.source))?;
-    let review = review_from_entry(&tip);
-
-    let mut repo_store = RepoStore::load(paths, config)?;
-    let canon = repo_store.resolve(&review.repo, on_missing)?;
-    let checkout = tip_source.checkout_spec(&review, &canon.path).await?;
-    let vcs = vcs_for(canon.vcs);
-    let ws_path = paths.workspace_dir(&stack_id);
-    if let Some(parent) = ws_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let outcome = vcs.add_workspace(&canon.path, &ws_path, &checkout, &stack_id, &review.version);
-    let (status, head_id, unapplied) = match &outcome {
-        Ok(head) => (Status::Ready, head.clone(), Vec::new()),
-        // The part of the stack that applied is still worth reviewing.
-        Err(e) if let Some(partial) = e.downcast_ref::<PartialApply>() => (
-            Status::Partial,
-            partial.head.clone(),
-            unapplied_members(
-                source.as_ref(),
-                vcs.as_ref(),
-                &ws_path,
-                &partial.head,
-                &stack.members,
-            ),
-        ),
-        // Recorded anyway (with the workspace left in place, per the vcs backends' own
-        // contract) so `rq show`/`rq path` can point at it for inspection.
-        Err(_) => (Status::ApplyFailed, String::new(), Vec::new()),
-    };
-    let ws = Workspace {
-        repo_path: canon.path.clone(),
-        vcs: canon.vcs,
-        workspace_path: ws_path.clone(),
-        head_id,
-        status,
-        tip: tip.key.clone(),
-        version: tip.version.clone(),
-        unapplied,
-    };
-    state.insert_workspace(stack_id.clone(), ws.clone());
-    for member in &stack.members {
-        if let Some(mut e) = state.get(member).cloned() {
-            e.stack_id = Some(stack_id.clone());
-            e.workspace_dismissed = false;
-            state.insert(e);
-        }
-    }
-    if status != Status::ApplyFailed {
-        position_at(source.as_ref(), &ws, key);
-    }
-    state.save(&paths.state_file())?;
-    repo_store.save()?;
-    match outcome {
-        Err(e) if status == Status::ApplyFailed => Err(e),
-        _ => Ok(ws_path),
-    }
+    Ok((entry, stack, id))
 }
 
 /// The members of a stack with no commit reachable from `head` in the workspace at `ws_path`.
@@ -1009,6 +1159,12 @@ pub fn remove_workspace(paths: &Paths, key: &ReviewKey) -> Result<()> {
         bail!("`{key}` has no local workspace");
     };
 
+    let _repo = LockGuard::repo(paths, &ws.repo_path)?;
+    let _workspace = LockGuard::workspace(paths, &stack_id)?;
+    state = State::load(&paths.state_file())?;
+    let Some(ws) = state.workspace(&stack_id).cloned() else {
+        return Ok(());
+    };
     let vcs = vcs_for(ws.vcs);
     // Even when the directory is already gone, the parent repo still has the workspace
     // registered; the backend forgets it.
@@ -1022,14 +1178,15 @@ pub fn remove_workspace(paths: &Paths, key: &ReviewKey) -> Result<()> {
     }
 
     remove_empty_parents(&ws.workspace_path, &paths.workspaces_dir());
-    state.remove_workspace(&stack_id);
-    state.for_each_entry_mut(|e| {
-        if e.stack_id.as_deref() == Some(stack_id.as_str()) {
-            e.stack_id = None;
-            e.workspace_dismissed = true;
-        }
-    });
-    state.save(&paths.state_file())
+    commit(paths, &mut state, false, |state| {
+        state.remove_workspace(&stack_id);
+        state.for_each_entry_mut(|e| {
+            if e.stack_id.as_deref() == Some(stack_id.as_str()) {
+                e.stack_id = None;
+                e.workspace_dismissed = true;
+            }
+        });
+    })
 }
 
 #[cfg(test)]
@@ -1824,6 +1981,8 @@ mod tests {
     /// trailer like `moz-phab patch` leaves.
     struct StackSource {
         upstream: std::path::PathBuf,
+        /// Simulate a user changing state while sync is waiting for the source.
+        write_during_queue: Option<Paths>,
         queue: std::sync::Mutex<Vec<Review>>,
         lifecycle: std::sync::Mutex<Lifecycle>,
         /// When set, `checkout_spec` fails with `RateLimited`.
@@ -1837,6 +1996,7 @@ mod tests {
         fn new(upstream: &Path) -> Self {
             Self {
                 upstream: upstream.to_path_buf(),
+                write_during_queue: None,
                 queue: Default::default(),
                 lifecycle: std::sync::Mutex::new(Lifecycle::Open),
                 rate_limited: Default::default(),
@@ -1900,6 +2060,13 @@ mod tests {
         }
 
         async fn fetch_queue(&self) -> Result<Queue> {
+            if let Some(paths) = &self.write_during_queue {
+                State::update(paths, |state| {
+                    let mut entry = state.get(&stk(1)).unwrap().clone();
+                    entry.workspace_dismissed = true;
+                    state.insert(entry);
+                })?;
+            }
             Ok(Queue {
                 reviews: self.queue.lock().unwrap().clone(),
                 ..Default::default()
@@ -1964,6 +2131,78 @@ mod tests {
 
     fn stk(n: u32) -> ReviewKey {
         ReviewKey::new("stk", format!("D{n}"))
+    }
+
+    #[tokio::test]
+    async fn a_state_write_during_queue_fetch_survives_sync() {
+        let repos = make_repos();
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        let mut source = StackSource::new(&repos.upstream);
+        source.set_queue(vec![source.review(1, &[], "1")]);
+        sync(&[Box::new(source)], &paths, None, false)
+            .await
+            .unwrap();
+        source = StackSource::new(&repos.upstream);
+        source.set_queue(vec![source.review(1, &[], "2")]);
+        source.write_during_queue = Some(paths.clone());
+        sync(&[Box::new(source)], &paths, None, false)
+            .await
+            .unwrap();
+        let state = State::load(&paths.state_file()).unwrap();
+        let entry = state.get(&stk(1)).unwrap();
+        assert!(entry.workspace_dismissed);
+        assert_eq!(entry.version, "2");
+    }
+
+    #[tokio::test]
+    async fn existing_workspace_fetch_ignores_run_repo_and_other_workspace_locks() {
+        let (_repos, _tmp, paths, sources) = stack_fixture();
+        sync(&sources, &paths, None, false).await.unwrap();
+        let expected = fetch_local(
+            &sources,
+            &paths,
+            &Config::default(),
+            &stk(1),
+            OnMissing::Clone,
+        )
+        .await
+        .unwrap();
+        let state = State::load(&paths.state_file()).unwrap();
+        let repo = state.workspace_for(&stk(1)).unwrap().repo_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_paths = paths.clone();
+        let holder = std::thread::spawn(move || {
+            let mut run = lock_paths.open_sync_lock().unwrap();
+            let _run = run.write().unwrap();
+            let _repo = LockGuard::repo(&lock_paths, &repo).unwrap();
+            let _workspace = LockGuard::workspace(&lock_paths, "stk/D99").unwrap();
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(fetch_local(
+                    &sources,
+                    &paths,
+                    &Config::default(),
+                    &stk(1),
+                    OnMissing::Clone,
+                ));
+            done_tx.send(result).unwrap();
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            result.expect("fetch blocked on an unrelated lock").unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -2600,6 +2839,52 @@ mod tests {
                 .count(),
             String::from_utf8_lossy(&refs.stdout).trim().to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn prune_skips_an_unrecorded_workspace_while_its_creator_holds_the_lock() {
+        let repos = make_repos();
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        let server = MockServer::start().await;
+        let (ws_path, canon) = orphaned_workspace(&repos, &paths, &server).await;
+        let _creator = LockGuard::workspace(&paths, "gh/moz/proj/1").unwrap();
+        let mut report = SyncReport::default();
+        let state = State::load(&paths.state_file()).unwrap();
+        prune_orphans(
+            &paths,
+            &state,
+            BTreeSet::from([canon.clone()]),
+            None,
+            false,
+            &mut report,
+        )
+        .unwrap();
+        assert!(ws_path.exists());
+        assert!(report.pruned.is_empty());
+        assert!(report.prune_flagged.is_empty());
+        assert_eq!(worktrees_and_pins(&canon).0, 2);
+        assert!(!worktrees_and_pins(&canon).1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prune_rechecks_state_after_its_snapshot() {
+        let (_repos, _tmp, paths, sources) = stack_fixture();
+        sync(&sources, &paths, None, false).await.unwrap();
+        let stale = State::load(&paths.state_file()).unwrap();
+        let ws_path = fetch_local(
+            &sources,
+            &paths,
+            &Config::default(),
+            &stk(1),
+            OnMissing::Clone,
+        )
+        .await
+        .unwrap();
+        let mut report = SyncReport::default();
+        prune_orphans(&paths, &stale, BTreeSet::new(), None, false, &mut report).unwrap();
+        assert!(ws_path.exists());
+        assert!(report.pruned.is_empty());
     }
 
     #[tokio::test]

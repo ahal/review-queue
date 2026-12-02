@@ -178,6 +178,7 @@ impl RepoStore {
             .into());
         }
 
+        let _repo = LockGuard::repo(&self.paths, &dest)?;
         if dest.exists() {
             // Self-heal a registry that fell out of sync with the filesystem - e.g. a prior run
             // cloned this but was interrupted before it could save `repos.json`. Trust an
