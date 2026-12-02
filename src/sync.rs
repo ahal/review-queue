@@ -937,6 +937,19 @@ pub async fn fetch_local(
     key: &ReviewKey,
     on_missing: OnMissing,
 ) -> Result<std::path::PathBuf> {
+    fetch_local_with_wait(sources, paths, config, key, on_missing, |_| {}).await
+}
+
+/// Fetch with notifications when a workspace lock blocks or becomes available, so the TUI can
+/// explain a wait without coupling the sync engine to its event loop.
+pub(crate) async fn fetch_local_with_wait(
+    sources: &[Box<dyn ReviewSource>],
+    paths: &Paths,
+    config: &Config,
+    key: &ReviewKey,
+    on_missing: OnMissing,
+    on_wait: impl Fn(Option<&str>),
+) -> Result<PathBuf> {
     paths.ensure_dirs()?;
     let source = sources
         .iter()
@@ -948,7 +961,7 @@ pub async fn fetch_local(
         let (_, _, stack_id) = fetch_context(&mut state, key)?;
         {
             // Positioning only touches this worktree; unrelated canonical-repo work can proceed.
-            let _workspace = LockGuard::workspace(paths, &stack_id)?;
+            let _workspace = fetch_workspace_lock(paths, &stack_id, &on_wait)?;
             state = State::load(&paths.state_file())?;
             let (_, _, fresh_id) = fetch_context(&mut state, key)?;
             if fresh_id != stack_id {
@@ -982,7 +995,7 @@ pub async fn fetch_local(
             repo_store.resolve(&tip.repo, on_missing)?
         };
         let _repo = LockGuard::repo(paths, &canon.path)?;
-        let _workspace = LockGuard::workspace(paths, &stack_id)?;
+        let _workspace = fetch_workspace_lock(paths, &stack_id, &on_wait)?;
         state = State::load(&paths.state_file())?;
         let (entry, stack, fresh_id) = fetch_context(&mut state, key)?;
         if fresh_id != stack_id {
@@ -1063,6 +1076,21 @@ pub async fn fetch_local(
             _ => Ok(ws_path),
         };
     }
+}
+
+/// Report contention before blocking, and clear it once this workspace can be used.
+fn fetch_workspace_lock(
+    paths: &Paths,
+    id: &str,
+    on_wait: &impl Fn(Option<&str>),
+) -> Result<LockGuard> {
+    if let Some(guard) = LockGuard::try_workspace(paths, id)? {
+        return Ok(guard);
+    }
+    on_wait(Some(id));
+    let guard = LockGuard::workspace(paths, id)?;
+    on_wait(None);
+    Ok(guard)
 }
 
 /// Derive the lock identity again after waiting: another writer may have joined this stack.
@@ -1149,44 +1177,52 @@ fn position_at(source: &dyn ReviewSource, ws: &Workspace, key: &ReviewKey) {
 /// backend's own `remove_workspace` can't clean up is finished off with a raw directory removal.
 /// The members are marked `workspace_dismissed` so `auto_workspace` doesn't recreate it.
 pub fn remove_workspace(paths: &Paths, key: &ReviewKey) -> Result<()> {
-    let mut state = State::load(&paths.state_file())?;
-    let entry = state
-        .get(key)
-        .cloned()
-        .with_context(|| format!("`{key}` isn't tracked"))?;
-    let (Some(stack_id), Some(ws)) = (entry.stack_id.clone(), state.workspace_of(&entry).cloned())
-    else {
-        bail!("`{key}` has no local workspace");
-    };
+    loop {
+        let mut state = State::load(&paths.state_file())?;
+        let entry = state
+            .get(key)
+            .cloned()
+            .with_context(|| format!("`{key}` isn't tracked"))?;
+        let (Some(stack_id), Some(ws)) =
+            (entry.stack_id.clone(), state.workspace_of(&entry).cloned())
+        else {
+            bail!("`{key}` has no local workspace");
+        };
 
-    let _repo = LockGuard::repo(paths, &ws.repo_path)?;
-    let _workspace = LockGuard::workspace(paths, &stack_id)?;
-    state = State::load(&paths.state_file())?;
-    let Some(ws) = state.workspace(&stack_id).cloned() else {
-        return Ok(());
-    };
-    let vcs = vcs_for(ws.vcs);
-    // Even when the directory is already gone, the parent repo still has the workspace
-    // registered; the backend forgets it.
-    if vcs
-        .remove_workspace(&ws.repo_path, &ws.workspace_path, &stack_id)
-        .is_err()
-        && ws.workspace_path.exists()
-    {
-        std::fs::remove_dir_all(&ws.workspace_path)
-            .with_context(|| format!("removing {}", ws.workspace_path.display()))?;
-    }
+        let locked_repo = ws.repo_path;
+        let _repo = LockGuard::repo(paths, &locked_repo)?;
+        let _workspace = LockGuard::workspace(paths, &stack_id)?;
+        state = State::load(&paths.state_file())?;
+        let Some(ws) = state.workspace(&stack_id).cloned() else {
+            return Ok(());
+        };
+        if ws.repo_path != locked_repo {
+            // A deletion followed by a fetch may have resolved the same id to a different repo.
+            continue;
+        }
+        let vcs = vcs_for(ws.vcs);
+        // Even when the directory is already gone, the parent repo still has the workspace
+        // registered; the backend forgets it.
+        if vcs
+            .remove_workspace(&ws.repo_path, &ws.workspace_path, &stack_id)
+            .is_err()
+            && ws.workspace_path.exists()
+        {
+            std::fs::remove_dir_all(&ws.workspace_path)
+                .with_context(|| format!("removing {}", ws.workspace_path.display()))?;
+        }
 
-    remove_empty_parents(&ws.workspace_path, &paths.workspaces_dir());
-    commit(paths, &mut state, false, |state| {
-        state.remove_workspace(&stack_id);
-        state.for_each_entry_mut(|e| {
-            if e.stack_id.as_deref() == Some(stack_id.as_str()) {
-                e.stack_id = None;
-                e.workspace_dismissed = true;
-            }
+        remove_empty_parents(&ws.workspace_path, &paths.workspaces_dir());
+        return commit(paths, &mut state, false, |state| {
+            state.remove_workspace(&stack_id);
+            state.for_each_entry_mut(|e| {
+                if e.stack_id.as_deref() == Some(stack_id.as_str()) {
+                    e.stack_id = None;
+                    e.workspace_dismissed = true;
+                }
+            });
         });
-    })
+    }
 }
 
 #[cfg(test)]

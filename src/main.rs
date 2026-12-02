@@ -92,7 +92,7 @@ async fn sync_cmd(
     let mut lock = paths.open_sync_lock()?;
     let _guard = lock.try_write().map_err(|_| {
         anyhow::anyhow!(
-            "another `rq sync` or `rq fetch` is already running (lock: {})",
+            "another `rq sync` is already running (lock: {})",
             paths.sync_lock_file().display()
         )
     })?;
@@ -118,14 +118,6 @@ async fn sync_cmd(
 
 async fn fetch_cmd(paths: &Paths, config: &Config, config_path: &Path, id: &str) -> Result<()> {
     let key = resolve_key(paths, id)?;
-    let mut lock = paths.open_sync_lock()?;
-    let _guard = lock.try_write().map_err(|_| {
-        anyhow::anyhow!(
-            "another `rq sync` or `rq fetch` is already running (lock: {})",
-            paths.sync_lock_file().display()
-        )
-    })?;
-
     let sources = build_sources(config, paths).await?;
     let mut on_missing = if config.auto_clone {
         OnMissing::Clone

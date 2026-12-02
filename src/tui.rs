@@ -18,7 +18,7 @@
 //! be interrupted, so cancellation detaches from the operation and turns the spinner red.
 //! `finish_fetch` removes newly created workspaces after cancellation. `f` fetches or refreshes
 //! in the background without running a target. `r` runs a full `rq sync` in the background
-//! (under `sync.lock`, like fetches and deletes), then reloads the list from `state.json`.
+//! (under `sync.lock`), then reloads the list from `state.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::CommandExt;
@@ -40,7 +40,7 @@ use crate::paths::Paths;
 use crate::repo::{NeedsClone, OnMissing};
 use crate::source::ReviewSource;
 use crate::stacks;
-use crate::state::{ReviewEntry, ReviewKey, State, Status};
+use crate::state::{ReviewEntry, ReviewKey, State};
 use crate::sync;
 use crate::target::{self, Action, Target};
 use crate::vcs;
@@ -87,6 +87,8 @@ struct Fetch {
     /// tells `finish_fetch` to clean up instead of opening the workspace.
     cancelled: Arc<AtomicBool>,
     frame: usize,
+    /// Stack whose workspace lock the worker is waiting for.
+    waiting: Option<String>,
     /// A workspace deletion (`begin_delete`) rather than a fetch - shares the spinner but can't
     /// be cancelled.
     deleting: bool,
@@ -934,12 +936,8 @@ fn prompt_delete_workspace(s: &mut Cursive, key: ReviewKey, sharing: usize) {
     s.add_layer(vim_keys(dialog));
 }
 
-/// Run `f` while holding `sync.lock`, blocking until it's free. Every TUI fetch/delete runs vcs
-/// commands against a canonical repo and rewrites state.json, so two in flight at once (on
-/// different stacks in the same repo, or alongside a cron `rq sync`) would race: concurrent
-/// `jj git fetch`es fail with "incorrect old value provided", and the last state.json write
-/// silently drops the other's workspace.
-fn with_sync_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Only whole syncs share the run lock; fetches and deletes acquire their own narrower locks.
+fn with_run_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut lock = paths.open_sync_lock()?;
     let _guard = lock.write()?;
     f()
@@ -948,6 +946,11 @@ fn with_sync_lock<T>(paths: &Paths, f: impl FnOnce() -> Result<T>) -> Result<T> 
 /// Runs `sync::remove_workspace` on a background thread, showing the same row spinner as a
 /// fetch while it works - deleting a big worktree can take a while.
 fn begin_delete(s: &mut Cursive, key: ReviewKey) {
+    begin_workspace_removal(s, key, false);
+}
+
+/// Keep cancellation cleanup off the UI thread too: repo operations may still be busy.
+fn begin_workspace_removal(s: &mut Cursive, key: ReviewKey, cleanup: bool) {
     let guard = fetch_guard(s, &key);
     let Some(ctx) = s.user_data::<Ctx>() else {
         return;
@@ -957,6 +960,7 @@ fn begin_delete(s: &mut Cursive, key: ReviewKey) {
         Fetch {
             cancelled: Arc::new(AtomicBool::new(false)),
             frame: 0,
+            waiting: None,
             deleting: true,
         },
     );
@@ -968,19 +972,32 @@ fn begin_delete(s: &mut Cursive, key: ReviewKey) {
 
     let cb_sink = s.cb_sink().clone();
     std::thread::spawn(move || {
-        let result = with_sync_lock(&paths, || sync::remove_workspace(&paths, &key));
+        let result = sync::remove_workspace(&paths, &key);
         done.store(true, Ordering::SeqCst);
-        let _ = cb_sink.send(Box::new(move |s| finish_delete(s, key, guard, result)));
+        let _ = cb_sink.send(Box::new(move |s| {
+            finish_delete(s, key, guard, result, cleanup)
+        }));
     });
 }
 
-fn finish_delete(s: &mut Cursive, key: ReviewKey, guard: ReviewKey, result: Result<()>) {
+fn finish_delete(
+    s: &mut Cursive,
+    key: ReviewKey,
+    guard: ReviewKey,
+    result: Result<()>,
+    cleanup: bool,
+) {
     if let Some(ctx) = s.user_data::<Ctx>() {
         ctx.fetching.remove(&guard);
     }
-    match result {
-        Ok(()) => set_status(s, format!("deleted workspace for {key}")),
-        Err(e) => set_status(s, format!("failed to delete workspace for {key}: {e:#}")),
+    match (result, cleanup) {
+        (Ok(()), true) => set_status(s, format!("cancelled fetching {key}; workspace cleaned up")),
+        (Err(e), true) => set_status(
+            s,
+            format!("cancelled fetching {key}; cleanup failed: {e:#}"),
+        ),
+        (Ok(()), false) => set_status(s, format!("deleted workspace for {key}")),
+        (Err(e), false) => set_status(s, format!("failed to delete workspace for {key}: {e:#}")),
     }
     reload(s);
 }
@@ -1037,20 +1054,7 @@ fn run_target(s: &mut Cursive, key: ReviewKey, idx: usize) {
         set_status(s, msg);
         return;
     }
-    // A workspace left `ApplyFailed` (or deleted from disk) doesn't count: `fetch_local` tears it
-    // down and rebuilds it, which on a large repo takes long enough to freeze the UI if run inline.
-    let has_workspace = State::load(&ctx.paths.state_file()).ok().is_some_and(|st| {
-        st.workspace_for(&key)
-            .is_some_and(|ws| ws.status != Status::ApplyFailed && ws.workspace_path.is_dir())
-    });
-
-    if has_workspace {
-        // Already fetched - `fetch_local` is a fast, local no-op in this case, so there's
-        // nothing worth showing a spinner for.
-        do_open_locally(s, key, on_missing, Some(idx));
-    } else {
-        begin_fetch(s, key, on_missing, Some(idx));
-    }
+    begin_fetch(s, key, on_missing, Some(idx));
 }
 
 /// Fetches in the background, then runs the chosen target if one was requested.
@@ -1065,6 +1069,7 @@ fn begin_fetch(s: &mut Cursive, key: ReviewKey, on_missing: OnMissing, then: Opt
         Fetch {
             cancelled: cancelled.clone(),
             frame: 0,
+            waiting: None,
             deleting: false,
         },
     );
@@ -1083,15 +1088,32 @@ fn begin_fetch(s: &mut Cursive, key: ReviewKey, on_missing: OnMissing, then: Opt
     let cb_sink = s.cb_sink().clone();
     let worker_key = key.clone();
     std::thread::spawn(move || {
-        let result = with_sync_lock(&paths, || {
-            handle.block_on(sync::fetch_local(
-                &sources,
-                &paths,
-                &config,
-                &worker_key,
-                on_missing,
-            ))
-        });
+        let result = handle.block_on(sync::fetch_local_with_wait(
+            &sources,
+            &paths,
+            &config,
+            &worker_key,
+            on_missing,
+            |waiting| {
+                let waiting = waiting.map(str::to_string);
+                let key = worker_key.clone();
+                let guard = guard.clone();
+                let _ = cb_sink.send(Box::new(move |s| {
+                    let active = s.user_data::<Ctx>().and_then(|ctx| {
+                        let fetch = ctx.fetching.get_mut(&guard)?;
+                        fetch.waiting = waiting.clone();
+                        Some(!fetch.cancelled.load(Ordering::SeqCst))
+                    });
+                    if active == Some(true) {
+                        let msg = waiting.map_or_else(
+                            || format!("fetching {key}"),
+                            |stack| waiting_message(&stack),
+                        );
+                        set_status(s, msg);
+                    }
+                }));
+            },
+        ));
         done.store(true, Ordering::SeqCst);
         let _ = cb_sink.send(Box::new(move |s| {
             finish_fetch(s, worker_key, guard, result, cancelled, then, had_workspace)
@@ -1112,10 +1134,11 @@ fn fetch_guard(s: &mut Cursive, key: &ReviewKey) -> ReviewKey {
         .unwrap_or_else(|| key.clone())
 }
 
-/// Cancels a review's in-flight fetch (`d` on its row, see `delete_workspace_selected`).
-/// `fetch_local`'s `git`/`jj` calls have no cancellation points, so the operation keeps running in
-/// the background: the spinner turns red until it completes, and `finish_fetch` then removes
-/// whatever workspace it created.
+/// Explain workspace contention consistently in callbacks and the sync ticker.
+fn waiting_message(stack: &str) -> String {
+    format!("waiting for sync to finish with {stack}")
+}
+
 fn busy_message(key: &ReviewKey, f: &Fetch) -> String {
     if f.deleting {
         format!("{key} is being deleted")
@@ -1124,6 +1147,10 @@ fn busy_message(key: &ReviewKey, f: &Fetch) -> String {
     }
 }
 
+/// Cancels a review's in-flight fetch (`d` on its row, see `delete_workspace_selected`).
+/// `fetch_local`'s `git`/`jj` calls have no cancellation points, so the operation keeps running in
+/// the background: the spinner turns red until it completes, and `finish_fetch` then removes
+/// whatever workspace it created.
 fn cancel_fetch(s: &mut Cursive, key: &ReviewKey) {
     if s.user_data::<Ctx>()
         .and_then(|ctx| ctx.fetching.get(key))
@@ -1202,14 +1229,14 @@ fn finish_fetch(
     if cancelled.load(Ordering::SeqCst) {
         let status = match &result {
             Ok(_) if had_workspace => format!("cancelled fetching {key}; existing workspace kept"),
-            Ok(_) => match s
-                .user_data::<Ctx>()
-                .map(|ctx| with_sync_lock(&ctx.paths, || sync::remove_workspace(&ctx.paths, &key)))
-            {
-                Some(Ok(())) => format!("cancelled fetching {key}; workspace cleaned up"),
-                Some(Err(e)) => format!("cancelled fetching {key}; cleanup failed: {e:#}"),
-                None => format!("cancelled fetching {key}"),
-            },
+            Ok(_) => {
+                set_status(
+                    s,
+                    format!("cancelled fetching {key}; cleaning up workspace"),
+                );
+                begin_workspace_removal(s, key, true);
+                return;
+            }
             Err(_) => format!("cancelled fetching {key}"),
         };
         set_status(s, status);
@@ -1241,43 +1268,6 @@ fn finish_fetch(
                 reload(s);
             }
         },
-    }
-}
-
-fn do_open_locally(s: &mut Cursive, key: ReviewKey, on_missing: OnMissing, then: Option<usize>) {
-    let outcome = s.user_data::<Ctx>().map(|ctx| {
-        tokio::task::block_in_place(|| {
-            with_sync_lock(&ctx.paths, || {
-                ctx.handle.clone().block_on(sync::fetch_local(
-                    &ctx.sources,
-                    &ctx.paths,
-                    &ctx.config,
-                    &key,
-                    on_missing,
-                ))
-            })
-        })
-    });
-
-    match outcome {
-        // Either way `fetch_local` may have written a workspace to state.json (even a failed
-        // apply is recorded, left in place for inspection) - reload to reflect that. The actual
-        // subshell only gets launched by `run_event_loop`, which alone is allowed to tear down
-        // the backend.
-        Some(Ok(path)) => {
-            if let Some(idx) = then {
-                launch(s, key, Some(path), idx);
-            }
-            reload(s);
-        }
-        Some(Err(e)) => match e.downcast::<NeedsClone>() {
-            Ok(needs_clone) => prompt_clone(s, key, needs_clone.url, needs_clone.dest, then),
-            Err(e) => {
-                set_status(s, format!("error fetching {key}: {e:#}"));
-                reload(s);
-            }
-        },
-        None => {}
     }
 }
 
@@ -1345,14 +1335,24 @@ fn sync_and_reload(s: &mut Cursive) {
                 break;
             }
             let sent = ticker_sink.send(Box::new(|s| {
-                let frame = s.user_data::<Ctx>().and_then(|ctx| {
+                let progress = s.user_data::<Ctx>().and_then(|ctx| {
                     let f = ctx.syncing.as_mut()?;
                     *f = f.wrapping_add(1);
-                    Some(*f)
+                    let waiting = ctx.fetching.values().find_map(|fetch| {
+                        (!fetch.cancelled.load(Ordering::SeqCst))
+                            .then_some(fetch.waiting.as_deref())
+                            .flatten()
+                    });
+                    Some(waiting.map_or_else(
+                        || {
+                            let spin = SPINNER_FRAMES[*f % SPINNER_FRAMES.len()];
+                            format!("{spin} syncing…")
+                        },
+                        waiting_message,
+                    ))
                 });
-                if let Some(frame) = frame {
-                    let spin = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
-                    set_status(s, format!("{spin} syncing…"));
+                if let Some(progress) = progress {
+                    set_status(s, progress);
                 }
             }));
             if sent.is_err() {
@@ -1363,7 +1363,7 @@ fn sync_and_reload(s: &mut Cursive) {
 
     let cb_sink = s.cb_sink().clone();
     std::thread::spawn(move || {
-        let result = with_sync_lock(&paths, || {
+        let result = with_run_lock(&paths, || {
             handle.block_on(async {
                 let mut report = sync::sync(&sources, &paths, None, false).await?;
                 sync::auto_workspace(&sources, &paths, &config, &mut report, false).await?;
@@ -1478,7 +1478,9 @@ fn reload(s: &mut Cursive) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{RepoRef, ReviewKind};
+    use crate::lock::LockGuard;
+    use crate::source::{Checkout, Lifecycle, Queue, RepoRef, Review, ReviewKind};
+    use crate::state::{Status, Workspace};
 
     fn entry(id: &str, diff_stat: Option<&str>) -> ReviewEntry {
         ReviewEntry {
@@ -1502,6 +1504,141 @@ mod tests {
             description: None,
             modified: None,
         }
+    }
+
+    /// Existing-workspace opens must stay local, even when they wait for another process.
+    struct LocalOnlySource;
+
+    #[async_trait::async_trait]
+    impl ReviewSource for LocalOnlySource {
+        fn name(&self) -> &str {
+            "moz"
+        }
+
+        async fn fetch_queue(&self) -> Result<Queue> {
+            panic!("unexpected network call")
+        }
+
+        async fn checkout_spec(&self, _: &Review, _: &std::path::Path) -> Result<Checkout> {
+            panic!("existing workspace should not be rebuilt")
+        }
+
+        async fn fetch_status(
+            &self,
+            _: &[String],
+        ) -> Result<Vec<(String, std::result::Result<Lifecycle, String>)>> {
+            panic!("unexpected network call")
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_workspace_open_waits_in_background_and_can_be_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut siv = cursive::CursiveRunnable::new::<std::io::Error, _>(|| {
+            Ok(cursive::backends::puppet::Backend::init(None))
+        });
+        let key = ReviewKey::new("moz", "D1");
+        let mut first = entry("D1", None);
+        first.stack_id = Some(key.slug());
+        let mut ctx = ctx_with_state(tmp.path(), vec![first, entry("D2", None)]);
+        ctx.sources = Arc::new(vec![Box::new(LocalOnlySource)]);
+        ctx.targets = Arc::new(vec![Target {
+            id: "workspace".into(),
+            description: "Open workspace".into(),
+            key: None,
+            action: Action::Command {
+                command: "true".into(),
+                workspace: true,
+                wait: true,
+            },
+        }]);
+        let paths = ctx.paths.clone();
+        let ws_path = paths.workspace_dir(&key.slug());
+        std::fs::create_dir_all(&ws_path).unwrap();
+        State::update(&paths, |state| {
+            state.insert_workspace(
+                key.slug(),
+                Workspace {
+                    repo_path: tmp.path().join("repo"),
+                    vcs: crate::config::VcsKind::Git,
+                    workspace_path: ws_path.clone(),
+                    head_id: "missing".into(),
+                    status: Status::Ready,
+                    tip: key.clone(),
+                    version: "1".into(),
+                    unapplied: Vec::new(),
+                },
+            )
+        })
+        .unwrap();
+        let held = LockGuard::workspace(&paths, &key.slug()).unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            // Release even if an inline-open regression blocks the test's UI thread.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+        });
+        siv.set_user_data(ctx);
+        siv.add_layer(
+            LinearLayout::vertical()
+                .child(SelectView::<Row>::new().with_name("reviews"))
+                .child(TextView::new("").with_name("status")),
+        );
+        reload(&mut siv);
+        let start = std::time::Instant::now();
+        run_target(&mut siv, key.clone(), 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "open blocked the UI thread"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            siv.runner().process_events();
+            if siv
+                .user_data::<Ctx>()
+                .unwrap()
+                .fetching
+                .get(&key)
+                .is_some_and(|f| f.waiting.is_some())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no waiting notification"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = siv
+            .call_on_name("status", |v: &mut TextView| {
+                v.get_content().source().to_string()
+            })
+            .unwrap();
+        assert_eq!(status, "waiting for sync to finish with moz/D1");
+        move_selection(&mut siv, true);
+        assert_eq!(selected_row(&mut siv).key().id, "D2");
+        cancel_fetch(&mut siv, &key);
+        assert!(
+            siv.user_data::<Ctx>().unwrap().fetching[&key]
+                .cancelled
+                .load(Ordering::SeqCst)
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !siv.user_data::<Ctx>().unwrap().fetching.is_empty() {
+            siv.runner().process_events();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background open did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(siv.user_data::<Ctx>().unwrap().pending_run.is_none());
+        assert!(
+            ws_path.exists(),
+            "cancellation must keep an existing workspace"
+        );
     }
 
     fn command_targets() -> Arc<Vec<Target>> {
@@ -2009,6 +2146,7 @@ key = "u"
             Fetch {
                 cancelled: flag.clone(),
                 frame: 0,
+                waiting: None,
                 deleting: false,
             },
         );
