@@ -56,6 +56,11 @@ pub struct RepoRef {
     /// repos and the tool-managed clone registry after normalization.
     pub urls: Vec<String>,
     pub display_name: String,
+    /// Why rq can't check this repo out (e.g. it's a Mercurial repo), if it can't. Such reviews
+    /// stay in the queue but never get a workspace: `sync` skips them and `RepoStore::resolve`
+    /// refuses them with this reason rather than attempting a clone that can't succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
 }
 
 #[derive(Debug, Clone)]

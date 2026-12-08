@@ -86,6 +86,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: String::new(),
+                unsupported: None,
             },
             kind: ReviewKind::Direct,
             version: "1".into(),

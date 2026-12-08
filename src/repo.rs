@@ -140,6 +140,9 @@ impl RepoStore {
 
     /// Resolve `repo_ref` to a canonical local repo. See the module docs for the lookup order.
     pub fn resolve(&mut self, repo_ref: &RepoRef, on_missing: OnMissing) -> Result<CanonicalRepo> {
+        if let Some(reason) = &repo_ref.unsupported {
+            bail!("{reason}");
+        }
         let normalized: Vec<String> = repo_ref.urls.iter().map(|u| normalize_url(u)).collect();
 
         if let Some(canon) = self.lookup_workdir(&normalized) {
@@ -480,6 +483,7 @@ mod tests {
         RepoRef {
             urls: urls.iter().map(|s| s.to_string()).collect(),
             display_name: "test/repo".into(),
+            unsupported: None,
         }
     }
 
@@ -741,6 +745,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec!["https://example.com/o/r".into()],
                 display_name: "o/r".into(),
+                unsupported: None,
             },
             kind: crate::source::ReviewKind::Direct,
             version: "1".into(),

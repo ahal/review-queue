@@ -314,6 +314,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec!["https://example.com/o/r".into()],
                 display_name: "o/r".into(),
+                unsupported: None,
             },
             kind: ReviewKind::Direct,
             version: "1".into(),

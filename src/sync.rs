@@ -236,10 +236,18 @@ pub async fn sync(
 /// review. A stack needs one if none of its members has a workspace, or if its workspace failed
 /// to apply and the stack has changed since (`reconcile_workspaces` leaves those alone, and
 /// retrying an unchanged stack would just fail the same way). Stacks with a member whose
-/// workspace the user deleted are skipped, including ones that grew a new review since.
+/// workspace the user deleted are skipped, including ones that grew a new review since. So are
+/// stacks in a repo rq can't check out (`RepoRef::unsupported`): retrying them every sync would
+/// only repeat the same error - `record_review` flags them once, when they're first added.
 fn missing_stacks(state: &State) -> Vec<ReviewKey> {
     stacks::group(state.iter())
         .into_iter()
+        .filter(|stack| {
+            // `fetch_local` resolves a stack's repo through its tip.
+            state
+                .get(&stack.tip)
+                .is_none_or(|tip| tip.repo.unsupported.is_none())
+        })
         .filter(|stack| {
             !stack
                 .members
@@ -318,6 +326,11 @@ fn record_review(review: &Review, state: &mut State, report: &mut SyncReport) {
         Some(entry) => entry,
         None => {
             report.added.push(review.key.clone());
+            if let Some(reason) = &review.repo.unsupported {
+                report
+                    .flagged
+                    .push((review.key.clone(), format!("no workspace: {reason}")));
+            }
             ReviewEntry {
                 key: review.key.clone(),
                 title: String::new(),
@@ -1956,6 +1969,7 @@ mod tests {
             repo: crate::source::RepoRef {
                 urls: vec!["https://example.com/o/r".into()],
                 display_name: "o/r".into(),
+                unsupported: None,
             },
             kind: crate::source::ReviewKind::Direct,
             version: "1".into(),
@@ -2050,6 +2064,7 @@ mod tests {
                 repo: crate::source::RepoRef {
                     urls: vec![self.upstream.to_string_lossy().to_string()],
                     display_name: "proj".into(),
+                    unsupported: None,
                 },
                 version: version.into(),
                 kind: crate::source::ReviewKind::Direct,
@@ -2286,6 +2301,50 @@ mod tests {
         assert!(entry.in_queue);
         assert!(!entry.resolved);
         assert_eq!(entry.version, sha);
+    }
+
+    /// A review in a repo rq can't check out (e.g. Mercurial) is flagged once when added, never
+    /// retried by `auto_workspace`, and refused by an explicit fetch with the reason - instead of
+    /// a doomed `git clone` on every sync.
+    #[tokio::test]
+    async fn unsupported_repo_is_flagged_once_and_never_fetched() {
+        use std::sync::atomic::Ordering;
+
+        let repos = make_repos();
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        let source = StackSource::new(&repos.upstream);
+        let mut review = source.review(1, &[], "1");
+        review.repo.unsupported = Some("`proj` is a Mercurial repository".into());
+        source.set_queue(vec![review]);
+        let calls = source.checkout_calls.clone();
+        let sources: Vec<Box<dyn ReviewSource>> = vec![Box::new(source)];
+        let config = auto_workspace_config();
+
+        for run in 0..2 {
+            let mut report = sync(&sources, &paths, None, false).await.unwrap();
+            assert!(report.missing_stacks.is_empty(), "run {run}");
+            auto_workspace(&sources, &paths, &config, &mut report, false)
+                .await
+                .unwrap();
+            assert!(report.fetched.is_empty(), "run {run}");
+            assert!(report.errors.is_empty(), "run {run}: {:?}", report.errors);
+            if run == 0 {
+                assert_eq!(report.flagged.len(), 1);
+                assert_eq!(report.flagged[0].0, stk(1));
+                assert!(report.flagged[0].1.contains("Mercurial"));
+            } else {
+                assert!(report.flagged.is_empty(), "{:?}", report.flagged);
+            }
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!paths.repos_file().exists(), "nothing should be cloned");
+
+        let err = fetch_local(&sources, &paths, &config, &stk(1), OnMissing::Clone)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Mercurial"), "{err:#}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     fn auto_workspace_config() -> Config {

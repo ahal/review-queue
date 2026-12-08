@@ -163,6 +163,7 @@ impl GithubSource {
             repo: RepoRef {
                 urls: vec![base_repo.clone_url.clone()],
                 display_name: base_repo.full_name.clone(),
+                unsupported: None,
             },
             version: pr.head.sha.clone(),
             kind: ReviewKind::Direct,
@@ -731,6 +732,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: "mozilla/gecko-dev".into(),
+                unsupported: None,
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,
@@ -783,6 +785,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: "mozilla/gecko-dev".into(),
+                unsupported: None,
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,
@@ -824,6 +827,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: "mozilla/gecko-dev".into(),
+                unsupported: None,
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,

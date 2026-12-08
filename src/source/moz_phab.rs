@@ -499,14 +499,30 @@ impl MozPhabSource {
                         .collect()
                 })
                 .unwrap_or_default();
-            if urls.is_empty() {
+            let display_name = repo.fields.short_name.unwrap_or_else(|| repo.phid.clone());
+            // A missing `vcs` is treated as git, matching what rq assumed before reading it.
+            let unsupported = match repo.fields.vcs.as_deref() {
+                None | Some("git") => None,
+                Some(vcs) => Some(format!(
+                    "Phabricator repo `{display_name}` is a {} repository; rq only supports git",
+                    match vcs {
+                        "hg" => "Mercurial",
+                        "svn" => "Subversion",
+                        other => other,
+                    }
+                )),
+            };
+            // An unsupported repo is never cloned, so it needs no URIs - and failing here
+            // would fail the whole queue fetch over one review.
+            if urls.is_empty() && unsupported.is_none() {
                 bail!("repository {} has no URIs", repo.phid);
             }
             out.insert(
-                repo.phid.clone(),
+                repo.phid,
                 RepoRef {
                     urls,
-                    display_name: repo.fields.short_name.unwrap_or(repo.phid),
+                    display_name,
+                    unsupported,
                 },
             );
         }
@@ -1083,6 +1099,8 @@ struct RepoFields {
     #[serde(rename = "shortName")]
     short_name: Option<String>,
     callsign: Option<String>,
+    /// `git`, `hg` or `svn`.
+    vcs: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1392,8 +1410,9 @@ mod tests {
         assert_eq!(stack[0].date_modified, 200);
     }
 
-    #[tokio::test]
-    async fn fetch_queue_end_to_end() {
+    /// Run `fetch_queue` against a mock queue holding one revision, D1, in the repo `repo` (a
+    /// `diffusion.repository.search` item for `PHID-REPO-1`), and return its single review.
+    async fn fetch_single_review(repo: Value) -> Review {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/user.whoami"))
@@ -1426,10 +1445,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/diffusion.repository.search"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[json!({
-                "phid": "PHID-REPO-1", "fields": {"shortName": "proj", "callsign": "PROJ"},
-                "attachments": {"uris": {"uris": [{"fields": {"uri": {"effective": "https://phab.example.com/source/proj.git"}}}]}},
-            })])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[repo])))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1441,10 +1457,19 @@ mod tests {
             .await;
 
         let src = MozPhabSource::for_test(cfg(&server.uri()), Some("t".into()));
-        let reviews = src.fetch_queue().await.unwrap().reviews;
-
+        let mut reviews = src.fetch_queue().await.unwrap().reviews;
         assert_eq!(reviews.len(), 1);
-        let r = &reviews[0];
+        reviews.remove(0)
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_end_to_end() {
+        let r = &fetch_single_review(json!({
+            "phid": "PHID-REPO-1", "fields": {"shortName": "proj", "callsign": "PROJ", "vcs": "git"},
+            "attachments": {"uris": {"uris": [{"fields": {"uri": {"effective": "https://phab.example.com/source/proj.git"}}}]}},
+        }))
+        .await;
+
         assert_eq!(r.key, ReviewKey::new("phab", "D1"));
         assert_eq!(r.title, "Fix the thing");
         assert_eq!(
@@ -1457,6 +1482,35 @@ mod tests {
             r.repo.urls,
             vec!["https://phab.example.com/source/proj.git".to_string()]
         );
+        assert_eq!(r.repo.unsupported, None);
+    }
+
+    /// A revision in a Mercurial repo (e.g. the legacy hg `mozilla-central`) stays in the queue
+    /// but is marked unsupported, since `git clone`-ing its hg URLs can never succeed.
+    #[tokio::test]
+    async fn fetch_queue_marks_hg_repos_unsupported() {
+        let r = fetch_single_review(json!({
+            "phid": "PHID-REPO-1", "fields": {"shortName": "mozilla-central", "callsign": "MOZILLACENTRAL", "vcs": "hg"},
+            "attachments": {"uris": {"uris": [{"fields": {"uri": {"effective": "https://hg.mozilla.org/mozilla-central"}}}]}},
+        }))
+        .await;
+
+        assert_eq!(r.key, ReviewKey::new("phab", "D1"));
+        let reason = r.repo.unsupported.expect("hg repo should be unsupported");
+        assert!(reason.contains("mozilla-central"), "{reason}");
+        assert!(reason.contains("Mercurial"), "{reason}");
+    }
+
+    /// An unsupported repo with no URIs must not fail the whole queue fetch.
+    #[tokio::test]
+    async fn fetch_queue_tolerates_unsupported_repo_without_uris() {
+        let r = fetch_single_review(json!({
+            "phid": "PHID-REPO-1", "fields": {"shortName": "legacy", "vcs": "svn"},
+        }))
+        .await;
+
+        assert!(r.repo.urls.is_empty());
+        assert!(r.repo.unsupported.is_some());
     }
 
     /// Regression guard for the N+1 pattern that used to trip Phabricator's rate limit: two
@@ -1650,6 +1704,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: "repo".into(),
+                unsupported: None,
             },
             version: "1".into(),
             kind: ReviewKind::Direct,
@@ -1716,6 +1771,7 @@ mod tests {
             repo: RepoRef {
                 urls: vec![],
                 display_name: "repo".into(),
+                unsupported: None,
             },
             version: "1".into(),
             kind: ReviewKind::Direct,
