@@ -50,9 +50,10 @@ into its workspace (needs `jq` and `fzf`).
 
 ## Configuration
 
-`config.toml` lives in the platform's config directory, or pass `--config`. All keys are optional,
-and a missing file means all defaults. With no `[source.*]` table, both GitHub and Mozilla's
-Phabricator are enabled with their defaults; configure either one to use only the ones listed.
+`config.toml` lives in the platform's config directory, or pass `--config` (or set `RQ_CONFIG`).
+All keys are optional, and a missing file means all defaults. With no `[source.*]` table, both
+GitHub and Mozilla's Phabricator are enabled with their defaults; configure either one to use only
+the ones listed.
 
 | Platform | Config file                                               | Data (`data_dir`)                                |
 | -------- | --------------------------------------------------------- | ------------------------------------------------ |

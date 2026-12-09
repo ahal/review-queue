@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 pub struct Cli {
     /// Path to config.toml [default: `$XDG_CONFIG_HOME/review-queue/config.toml` on Linux,
     /// `~/Library/Application Support/review-queue/config.toml` on macOS]
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "RQ_CONFIG")]
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]
