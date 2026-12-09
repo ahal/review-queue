@@ -11,6 +11,7 @@ use review_queue::paths::Paths;
 use review_queue::repo::{NeedsClone, OnMissing, RepoKind, RepoStore};
 use review_queue::source::ReviewSource;
 use review_queue::source::github::GithubSource;
+use review_queue::source::identity::IdentityCache;
 use review_queue::source::moz_phab::MozPhabSource;
 use review_queue::state::{ReviewEntry, ReviewKey, State};
 use review_queue::sync::{self, SyncReport};
@@ -72,12 +73,18 @@ fn init_logging(cli: &Cli) {
 /// Build a `ReviewSource` for each configured source.
 async fn build_sources(config: &Config, paths: &Paths) -> Result<Vec<Box<dyn ReviewSource>>> {
     let mut sources: Vec<Box<dyn ReviewSource>> = Vec::new();
+    let identity = IdentityCache::new(paths.identity_cache_file());
     if let Some(cfg) = &config.source.github {
         sources.push(Box::new(GithubSource::new(cfg.clone()).await?));
     }
     if let Some(cfg) = &config.source.moz_phab {
         sources.push(Box::new(
-            MozPhabSource::new(cfg.clone(), Some(paths.phab_diffstat_cache_file())).await?,
+            MozPhabSource::new(
+                cfg.clone(),
+                Some(paths.phab_diffstat_cache_file()),
+                identity,
+            )
+            .await?,
         ));
     }
     Ok(sources)

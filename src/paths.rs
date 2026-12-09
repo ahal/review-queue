@@ -75,6 +75,11 @@ impl Paths {
         self.data_dir.join("phab-diffstats.json")
     }
 
+    /// Who I am at each source - see `crate::source::identity`.
+    pub fn identity_cache_file(&self) -> PathBuf {
+        self.data_dir.join("identity.json")
+    }
+
     /// The `crate::workdir` scan cache.
     pub fn workdir_cache_file(&self) -> PathBuf {
         self.data_dir.join("workdir.json")

@@ -1587,6 +1587,7 @@ dependencies = [
  "insta",
  "open",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

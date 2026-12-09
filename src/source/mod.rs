@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod diffstat;
 pub mod github;
+pub mod identity;
 pub mod moz_phab;
 
 /// `{source}/{id}` identity for a review; re-exported here since sources produce it.

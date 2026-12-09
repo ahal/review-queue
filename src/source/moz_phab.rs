@@ -118,12 +118,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::MozPhabConfig;
 use crate::source::diffstat::{FileChange, format_diffstat};
+use crate::source::identity::IdentityCache;
 use crate::source::{
     Checkout, Lifecycle, Queue, RateLimited, RepoRef, Review, ReviewKey, ReviewKind, ReviewSource,
 };
@@ -144,10 +145,15 @@ pub struct MozPhabSource {
     rate_limited_at: Mutex<Option<Instant>>,
     /// Diffstats keyed by diff PHID - see `diff_stats_for`. `None` disables caching.
     diffstat_cache: Option<PathBuf>,
+    identity: IdentityCache,
 }
 
 impl MozPhabSource {
-    pub async fn new(cfg: MozPhabConfig, diffstat_cache: Option<PathBuf>) -> Result<Self> {
+    pub async fn new(
+        cfg: MozPhabConfig,
+        diffstat_cache: Option<PathBuf>,
+        identity: IdentityCache,
+    ) -> Result<Self> {
         let token = resolve_token(&cfg).await?;
         Ok(Self {
             cfg,
@@ -155,6 +161,7 @@ impl MozPhabSource {
             token,
             rate_limited_at: Mutex::new(None),
             diffstat_cache,
+            identity,
         })
     }
 
@@ -166,7 +173,42 @@ impl MozPhabSource {
             token,
             rate_limited_at: Mutex::new(None),
             diffstat_cache: None,
+            identity: IdentityCache::default(),
         }
+    }
+
+    /// My PHID, plus the groups I review for when `include_groups` is set. Cached on disk (see
+    /// `identity`), keyed by `include_groups` too since it changes the answer. Not held in memory:
+    /// the TUI keeps its sources for the whole session, and rereading the cache is what lets its
+    /// TTL pick up a newly joined group.
+    async fn me(&self) -> Result<Me> {
+        let key = format!("{}#groups={}", self.cfg.url, self.cfg.include_groups);
+        self.identity
+            .get_or_lookup(&key, self.token.as_deref(), self.lookup_me())
+            .await
+    }
+
+    async fn lookup_me(&self) -> Result<Me> {
+        let who: WhoAmI = self.call("user.whoami", json!({})).await?;
+        let mut phids = vec![who.phid.clone()];
+        let mut group_names: HashMap<String, String> = HashMap::new();
+        if self.cfg.include_groups {
+            let projects: Vec<ProjectItem> = self
+                .search_all(
+                    "project.search",
+                    json!({"constraints": {"members": [who.phid]}}),
+                )
+                .await?;
+            for p in projects {
+                group_names.insert(p.phid.clone(), p.fields.name);
+                phids.push(p.phid);
+            }
+        }
+        Ok(Me {
+            phid: who.phid,
+            phids,
+            group_names,
+        })
     }
 
     fn rate_limited_error() -> anyhow::Error {
@@ -590,23 +632,11 @@ impl ReviewSource for MozPhabSource {
     }
 
     async fn fetch_queue(&self) -> Result<Queue> {
-        let who: WhoAmI = self.call("user.whoami", json!({})).await?;
-        let my_phid = who.phid;
-
-        let mut mine_phids = vec![my_phid.clone()];
-        let mut group_names: HashMap<String, String> = HashMap::new();
-        if self.cfg.include_groups {
-            let projects: Vec<ProjectItem> = self
-                .search_all(
-                    "project.search",
-                    json!({"constraints": {"members": [my_phid]}}),
-                )
-                .await?;
-            for p in projects {
-                group_names.insert(p.phid.clone(), p.fields.name);
-                mine_phids.push(p.phid);
-            }
-        }
+        let Me {
+            phid: my_phid,
+            phids: mine_phids,
+            group_names,
+        } = &self.me().await?;
 
         let revisions: Vec<RevisionItem> = self
             .search_all(
@@ -627,7 +657,7 @@ impl ReviewSource for MozPhabSource {
         // batch those lookups (repos, stacks) across all of them at once - see the module docs.
         let mut candidates = Vec::new();
         for rev in revisions {
-            let Some(kind) = bucket_revision(&my_phid, &mine_phids, &group_names, &rev) else {
+            let Some(kind) = bucket_revision(my_phid, mine_phids, group_names, &rev) else {
                 continue;
             };
             let Some(repository_phid) = rev.fields.repository_phid.clone() else {
@@ -748,6 +778,15 @@ impl ReviewSource for MozPhabSource {
         }
         Ok(out)
     }
+}
+
+/// Who "me" is when deciding whether a revision is waiting on me - see `bucket_revision`.
+#[derive(Serialize, Deserialize)]
+struct Me {
+    phid: String,
+    /// `[phid, ...my group phids]`.
+    phids: Vec<String>,
+    group_names: HashMap<String, String>,
 }
 
 fn load_diffstat_cache(path: &Path) -> Result<HashMap<String, String>> {
