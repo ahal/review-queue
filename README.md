@@ -60,6 +60,7 @@ and a missing file means all defaults.
 workdir = "~/dev"           # existing checkouts here are used instead of cloning
 # auto_clone = true         # clone missing repos without asking
 # auto_workspace = true     # sync creates a workspace for every queued review
+# sort = "modified"         # oldest first instead of by id ("id"); `s` toggles it in the TUI
 # data_dir = "~/.local/share/review-queue"  # default: see the table above
 
 [source.github]
@@ -88,7 +89,7 @@ key = "v"
 
 [targets.diffview]
 command = "nvim +DiffviewOpen"   # run via sh -c
-key = "D"                        # optional; j k h l q d f r ? are reserved
+key = "D"                        # optional; j k h l q d f r s ? are reserved
 workspace = true                 # default: fetch first and run in the workspace
 wait = true                      # default: suspend the TUI until it exits
 ```

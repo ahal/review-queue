@@ -35,7 +35,7 @@ use cursive::traits::*;
 use cursive::utils::markup::StyledString;
 use cursive::views::{Dialog, LinearLayout, OnEventView, SelectView, TextView};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, SortOrder};
 use crate::paths::Paths;
 use crate::repo::{NeedsClone, OnMissing};
 use crate::source::ReviewSource;
@@ -56,6 +56,7 @@ enter         choose target…
 f             fetch
 d             delete workspace
 r             sync & reload
+s             sort by id/modified
 q / esc       quit
 ?             show this help";
 
@@ -66,6 +67,7 @@ struct Ctx {
     sources: Arc<Vec<Box<dyn ReviewSource>>>,
     handle: tokio::runtime::Handle,
     all: bool,
+    sort: SortOrder,
     /// Spinner frame of the background `rq sync` started by `r`, while one is running.
     syncing: Option<usize>,
     /// Reviews currently expanded to show their diffstat - any number at once, independently.
@@ -131,7 +133,8 @@ pub fn run(
     all: bool,
 ) -> Result<()> {
     let targets = Arc::new(target::resolve(&config.targets)?);
-    let (entries, unapplied) = load_rows(&paths, all)?;
+    let sort = config.sort;
+    let (entries, unapplied) = load_rows(&paths, all, sort)?;
     if entries.is_empty() {
         println!("No reviews tracked yet. Run `rq sync` first.");
         return Ok(());
@@ -149,6 +152,7 @@ pub fn run(
         sources: Arc::new(sources),
         handle: tokio::runtime::Handle::current(),
         all,
+        sort,
         syncing: None,
         expanded: BTreeSet::new(),
         pending_run: None,
@@ -202,6 +206,7 @@ pub fn run(
     siv.add_global_callback('d', delete_workspace_selected);
     siv.add_global_callback('f', fetch_selected);
     siv.add_global_callback('r', sync_and_reload);
+    siv.add_global_callback('s', toggle_sort);
 
     run_event_loop(siv)
 }
@@ -397,20 +402,49 @@ fn workspace_series(state: &State, key: &ReviewKey) -> Option<String> {
 }
 
 /// The reviews to list, plus those missing from a partially applied workspace.
-fn load_rows(paths: &Paths, all: bool) -> Result<(Vec<ReviewEntry>, BTreeSet<ReviewKey>)> {
+fn load_rows(
+    paths: &Paths,
+    all: bool,
+    sort: SortOrder,
+) -> Result<(Vec<ReviewEntry>, BTreeSet<ReviewKey>)> {
     let state = State::load(&paths.state_file())?;
     let unapplied = state
         .workspaces()
         .flat_map(|(_, ws)| ws.unapplied.iter().cloned())
         .collect();
-    let entries = order_by_stack(
+    let entries = list_order(
         state
             .iter()
             .filter(|e| all || e.in_queue)
             .cloned()
             .collect(),
+        sort,
     );
     Ok((entries, unapplied))
+}
+
+/// `entries` (in key order, as `State` yields them) in the order `rq show` lists them.
+pub fn list_order(mut entries: Vec<ReviewEntry>, sort: SortOrder) -> Vec<ReviewEntry> {
+    if sort == SortOrder::Modified {
+        // Stable, so ties (and the `None`s at the end) keep their key order. Sorting before
+        // `order_by_stack` puts each stack where its oldest member landed.
+        entries.sort_by(|a, b| match (a.modified, b.modified) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+    }
+    order_by_stack(entries)
+}
+
+fn toggle_sort(s: &mut Cursive) {
+    let Some(sort) = s.user_data::<Ctx>().map(|ctx| {
+        ctx.sort = ctx.sort.toggled();
+        ctx.sort
+    }) else {
+        return;
+    };
+    reload(s);
+    set_status(s, format!("sorted by {}", sort.name()));
 }
 
 /// Reorders `entries` so every stack's reviews sit together, bottom-most first. A stack shows up
@@ -1424,7 +1458,7 @@ fn sync_summary(report: &sync::SyncReport) -> String {
 fn reload(s: &mut Cursive) {
     let loaded = s.user_data::<Ctx>().map(|ctx| {
         (
-            load_rows(&ctx.paths, ctx.all),
+            load_rows(&ctx.paths, ctx.all, ctx.sort),
             ctx.expanded.clone(),
             ctx.fetching
                 .iter()
@@ -1833,6 +1867,36 @@ key = "u"
             ids,
             ["D9", "D1", "D2"],
             "D9 is D1's parent, so it comes first"
+        );
+    }
+
+    #[test]
+    fn sorting_by_modified_puts_oldest_first_and_keeps_stacks_together() {
+        let now = chrono::Utc::now();
+        let at = |id: &str, ancestors: &[&str], hours: Option<i64>| {
+            let mut e = stacked(id, ancestors);
+            e.modified = hours.map(|h| now - chrono::Duration::hours(h));
+            e
+        };
+        let entries = vec![
+            at("D1", &[], Some(5)),
+            at("D2", &[], None),
+            at("D3", &[], Some(1)),
+            at("D4", &["D3"], Some(9)),
+            at("D5", &[], Some(3)),
+            at("D6", &[], None),
+        ];
+        let ids = |sort| {
+            list_order(entries.clone(), sort)
+                .iter()
+                .map(|e| e.key.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(SortOrder::Id), ["D1", "D2", "D3", "D4", "D5", "D6"]);
+        // D3 is the newest but rides along with D4, its stack's oldest member.
+        assert_eq!(
+            ids(SortOrder::Modified),
+            ["D3", "D4", "D1", "D5", "D2", "D6"]
         );
     }
 
@@ -2322,6 +2386,7 @@ key = "u"
             sources: Arc::new(Vec::new()),
             handle: tokio::runtime::Handle::current(),
             all: true,
+            sort: SortOrder::Id,
             syncing: None,
             expanded: BTreeSet::new(),
             pending_run: None,

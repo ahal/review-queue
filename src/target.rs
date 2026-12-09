@@ -110,7 +110,7 @@ pub(crate) fn resolve_with(cfg: &BTreeMap<String, TargetConfig>, lrv: bool) -> R
     let mut keys = BTreeSet::new();
     for target in &targets {
         if let Some(key) = target.key {
-            if "jkhlqdfr?".contains(key) {
+            if "jkhlqdfrs?".contains(key) {
                 bail!("target `{}` key `{key}` is reserved", target.id);
             }
             if !keys.insert(key) {

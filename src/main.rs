@@ -336,7 +336,14 @@ async fn list(
     }
 
     let state = State::load(&paths.state_file())?;
-    let entries: Vec<&ReviewEntry> = state.iter().filter(|e| all || e.in_queue).collect();
+    let entries = tui::list_order(
+        state
+            .iter()
+            .filter(|e| all || e.in_queue)
+            .cloned()
+            .collect(),
+        config.sort,
+    );
     if entries.is_empty() {
         println!("No reviews tracked yet. Run `rq sync` first.");
         return Ok(());
@@ -346,7 +353,7 @@ async fn list(
     table.load_preset(UTF8_FULL_CONDENSED);
     table.set_header(vec!["KEY", "TITLE", "AUTHOR", "MODIFIED", "STATUS", "PATH"]);
     let now = chrono::Utc::now();
-    for e in entries {
+    for e in &entries {
         let (status, path) = match state.workspace_of(e) {
             Some(ws) => (
                 format!("{:?}", ws.status),

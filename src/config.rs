@@ -21,6 +21,9 @@ pub struct Config {
     /// Create workspaces during sync for every queued stack that doesn't have one.
     #[serde(default)]
     pub auto_workspace: bool,
+    /// How `rq show` orders reviews; the TUI's `s` key toggles it for the session.
+    #[serde(default)]
+    pub sort: SortOrder,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
 
@@ -109,6 +112,34 @@ pub struct GithubConfig {
     pub ignore_teams: Vec<String>,
     #[serde(default)]
     pub include_drafts: bool,
+}
+
+/// Order of the review list. Either way, a stack's reviews stay together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    /// By source, then repo and id.
+    #[default]
+    Id,
+    /// Least recently modified first; reviews with no known modification time go last. A stack
+    /// sits at its oldest member.
+    Modified,
+}
+
+impl SortOrder {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Id => Self::Modified,
+            Self::Modified => Self::Id,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Modified => "modified",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +235,14 @@ ignore_repos = ["mozilla/some-noisy-repo"]
         assert_eq!(cfg.workdir, Some(PathBuf::from("~/dev")));
         assert!(!cfg.auto_clone);
         assert!(!cfg.auto_workspace);
+    }
+
+    #[test]
+    fn parses_sort() {
+        assert_eq!(Config::default().sort, SortOrder::Id);
+        let cfg: Config = toml::from_str("sort = 'modified'").unwrap();
+        assert_eq!(cfg.sort, SortOrder::Modified);
+        assert!(toml::from_str::<Config>("sort = 'date'").is_err());
     }
 
     #[test]
