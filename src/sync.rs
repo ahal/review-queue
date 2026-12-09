@@ -232,6 +232,71 @@ pub async fn sync(
     Ok(report)
 }
 
+/// The queued reviews a target opened for `key` covers: `key` plus the rest of its stack (its
+/// ancestors and whatever shares its workspace), since a target like lrv shows the whole stack.
+pub fn dispatched_reviews(state: &State, key: &ReviewKey) -> Vec<ReviewKey> {
+    let Some(entry) = state.get(key) else {
+        return Vec::new();
+    };
+    let mut keys: BTreeSet<ReviewKey> = entry.ancestors.iter().cloned().collect();
+    keys.insert(key.clone());
+    if let Some(id) = &entry.stack_id {
+        keys.extend(state.members_of(id));
+    }
+    keys.into_iter()
+        .filter(|k| state.get(k).is_some_and(|e| e.in_queue))
+        .collect()
+}
+
+/// Asks each source whether `keys` are still waiting on you and takes the ones that aren't out
+/// of the queue, so a review acted on from a target (e.g. approved in lrv) disappears without a
+/// full sync. Only flips `in_queue`: the next sync's `fetch_status` settles whether it resolved.
+/// Returns the reviews dropped, and one message per source that couldn't be checked.
+pub async fn drop_unrequested(
+    sources: &[Box<dyn ReviewSource>],
+    paths: &Paths,
+    keys: &[ReviewKey],
+) -> Result<(Vec<ReviewKey>, Vec<String>)> {
+    let mut dropped = Vec::new();
+    let mut errors = Vec::new();
+    for source in sources {
+        let ids: Vec<String> = keys
+            .iter()
+            .filter(|k| k.source == source.name())
+            .map(|k| k.id.clone())
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        match source.fetch_requested(&ids).await {
+            Ok(requested) => dropped.extend(
+                requested
+                    .into_iter()
+                    .filter(|(_, requested)| !requested)
+                    .map(|(id, _)| ReviewKey::new(source.name(), id)),
+            ),
+            Err(e) => errors.push(format!("{}: {e:#}", source.name())),
+        }
+    }
+    if dropped.is_empty() {
+        return Ok((dropped, errors));
+    }
+    let (dropped, _) = State::update(paths, |state| {
+        dropped
+            .into_iter()
+            .filter(|key| {
+                let Some(mut entry) = state.get(key).filter(|e| e.in_queue).cloned() else {
+                    return false;
+                };
+                entry.in_queue = false;
+                state.insert(entry);
+                true
+            })
+            .collect::<Vec<_>>()
+    })?;
+    Ok((dropped, errors))
+}
+
 /// For each stack with a still-queued review that needs a workspace built, its bottom-most such
 /// review. A stack needs one if none of its members has a workspace, or if its workspace failed
 /// to apply and the stack has changed since (`reconcile_workspaces` leaves those alone, and
@@ -2042,6 +2107,8 @@ mod tests {
         checkout_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Ids whose patch doesn't apply.
         broken: std::sync::Mutex<Vec<String>>,
+        /// Ids `fetch_requested` reports as no longer waiting on you.
+        unrequested: Vec<String>,
     }
 
     impl StackSource {
@@ -2054,6 +2121,7 @@ mod tests {
                 rate_limited: Default::default(),
                 checkout_calls: Default::default(),
                 broken: Default::default(),
+                unrequested: Vec::new(),
             }
         }
 
@@ -2163,6 +2231,13 @@ mod tests {
             Ok(ids.iter().map(|id| (id.clone(), Ok(lifecycle))).collect())
         }
 
+        async fn fetch_requested(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+            Ok(ids
+                .iter()
+                .map(|id| (id.clone(), !self.unrequested.contains(id)))
+                .collect())
+        }
+
         fn is_commit_for(&self, review: &ReviewKey, message: &str) -> bool {
             message
                 .lines()
@@ -2184,6 +2259,36 @@ mod tests {
 
     fn stk(n: u32) -> ReviewKey {
         ReviewKey::new("stk", format!("D{n}"))
+    }
+
+    #[tokio::test]
+    async fn a_dispatched_stack_member_no_longer_requested_leaves_the_queue() {
+        let repos = make_repos();
+        let work_tmp = TempDir::new().unwrap();
+        let paths = paths_in(work_tmp.path());
+        let mut source = StackSource::new(&repos.upstream);
+        source.set_queue(vec![
+            source.review(1, &[], "1"),
+            source.review(2, &[1], "1"),
+            source.review(3, &[], "1"),
+        ]);
+        source.unrequested = vec!["D2".into(), "D3".into()];
+        let sources: Vec<Box<dyn ReviewSource>> = vec![Box::new(source)];
+        sync(&sources, &paths, None, false).await.unwrap();
+
+        let state = State::load(&paths.state_file()).unwrap();
+        let dispatched = dispatched_reviews(&state, &stk(2));
+        assert_eq!(dispatched, [stk(1), stk(2)], "D3 isn't part of D2's stack");
+
+        let (dropped, errors) = drop_unrequested(&sources, &paths, &dispatched)
+            .await
+            .unwrap();
+        assert_eq!(dropped, [stk(2)]);
+        assert!(errors.is_empty());
+        let state = State::load(&paths.state_file()).unwrap();
+        assert!(state.get(&stk(1)).unwrap().in_queue);
+        assert!(!state.get(&stk(2)).unwrap().in_queue);
+        assert!(state.get(&stk(3)).unwrap().in_queue, "not dispatched");
     }
 
     #[tokio::test]

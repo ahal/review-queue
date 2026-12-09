@@ -778,6 +778,28 @@ impl ReviewSource for MozPhabSource {
         }
         Ok(out)
     }
+
+    /// The same `bucket_revision` test `fetch_queue` applies, against just `ids`. A revision
+    /// that's vanished, closed or no longer actionable for me is no longer requested.
+    async fn fetch_requested(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+        let numeric_ids: Vec<u64> = ids.iter().map(|s| parse_id(s)).collect::<Result<_>>()?;
+        let me = self.me().await?;
+        let revisions: Vec<RevisionItem> = self
+            .search_all(
+                "differential.revision.search",
+                json!({"constraints": {"ids": numeric_ids}, "attachments": {"reviewers": true}}),
+            )
+            .await?;
+        let by_id: HashMap<u64, RevisionItem> = revisions.into_iter().map(|r| (r.id, r)).collect();
+        ids.iter()
+            .map(|id_str| {
+                let requested = by_id.get(&parse_id(id_str)?).is_some_and(|rev| {
+                    bucket_revision(&me.phid, &me.phids, &me.group_names, rev).is_some()
+                });
+                Ok((id_str.clone(), requested))
+            })
+            .collect()
+    }
 }
 
 /// Who "me" is when deciding whether a revision is waiting on me - see `bucket_revision`.
@@ -1377,6 +1399,55 @@ mod tests {
 
     fn call_response(result: Value) -> Value {
         json!({"result": result, "error_code": null, "error_info": null})
+    }
+
+    #[tokio::test]
+    async fn fetch_requested_applies_the_queue_bucketing_to_the_given_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/user.whoami"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(call_response(json!({"phid": ME, "userName": "ahal"}))),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/project.search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[])))
+            .mount(&server)
+            .await;
+        let rev = |id: u64, status: &str, mine: &str| {
+            json!({
+                "id": id, "phid": format!("PHID-DREV-{id}"),
+                "fields": {"title": "x", "authorPHID": "PHID-USER-other", "status": {"value": status}, "repositoryPHID": "PHID-REPO-1", "dateModified": 1},
+                "attachments": {"reviewers": {"reviewers": [{"reviewerPHID": ME, "status": mine}]}},
+            })
+        };
+        Mock::given(method("POST"))
+            .and(path("/api/differential.revision.search"))
+            .and(body_string_contains("constraints%5Bids%5D"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[
+                rev(1, "needs-review", "added"),
+                rev(2, "needs-review", "accepted"),
+                rev(3, "published", "added"),
+            ])))
+            .mount(&server)
+            .await;
+
+        let src = MozPhabSource::for_test(cfg(&server.uri()), Some("t".into()));
+        let ids: Vec<String> = ["D1", "D2", "D3", "D4"].map(String::from).into();
+        let requested = src.fetch_requested(&ids).await.unwrap();
+
+        assert_eq!(
+            requested,
+            [
+                ("D1".to_string(), true),
+                ("D2".to_string(), false),
+                ("D3".to_string(), false),
+                ("D4".to_string(), false),
+            ]
+        );
     }
 
     #[tokio::test]

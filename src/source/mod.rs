@@ -180,6 +180,15 @@ pub trait ReviewSource: Send + Sync {
         ids: &[String],
     ) -> Result<Vec<(String, std::result::Result<Lifecycle, String>)>>;
 
+    /// Whether each of `ids` (tracked reviews believed to be in the queue) is still waiting on
+    /// you, checked directly rather than via a whole `fetch_queue()`. Lets the TUI drop a review
+    /// you just acted on (e.g. approved from a target command) without a full sync. Only a
+    /// confident `false` drops anything, so when unsure answer `true` and leave it to the next
+    /// sync; the default does that for every review.
+    async fn fetch_requested(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+        Ok(ids.iter().map(|id| (id.clone(), true)).collect())
+    }
+
     /// Whether `message` (a commit message from a workspace built for a stack containing
     /// `review`) is the commit that carries `review`'s patch. Lets a stack workspace be
     /// positioned at one member's patch. Sources that don't stack reviews never need this.

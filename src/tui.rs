@@ -9,7 +9,9 @@
 //! configured target such as a tmux popup. In the picker, arrows or `j`/`k` navigate, Enter or `l`
 //! runs the selection, and Esc closes it; other characters are ignored. Configured targets run
 //! commands, optionally fetching first
-//! and suspending the TUI until they exit. See `run_event_loop` for why suspension tears down
+//! and suspending the TUI until they exit. On return, `recheck_dispatched` asks the sources in the
+//! background whether the review and the rest of its stack still need you, and drops those that
+//! don't from the list. See `run_event_loop` for why suspension tears down
 //! and recreates the backend. `rq sync` creates workspaces for queued reviews only with
 //! `auto_workspace` enabled.
 //! `d` deletes the selected workspace after confirmation, or cancels an in-flight fetch.
@@ -222,7 +224,7 @@ pub fn run(
 fn run_event_loop(mut siv: Cursive) -> Result<()> {
     enum Outcome {
         Quit,
-        RunTarget(PendingRun),
+        RunTarget(Box<PendingRun>),
     }
 
     loop {
@@ -236,7 +238,7 @@ fn run_event_loop(mut siv: Cursive) -> Result<()> {
                     .user_data::<Ctx>()
                     .and_then(|ctx| ctx.pending_run.take())
                 {
-                    break Outcome::RunTarget(run);
+                    break Outcome::RunTarget(Box::new(run));
                 }
                 if !runner.is_running() {
                     break Outcome::Quit;
@@ -253,20 +255,21 @@ fn run_event_loop(mut siv: Cursive) -> Result<()> {
                 let result = cmd.status();
                 let key = &run.key;
                 let path = &run.cwd;
-                match result {
-                    Ok(status) if status.success() => set_status(
-                        &mut siv,
-                        with_note(format!("back from {key} ({})", path.display()), &run.note),
-                    ),
-                    Ok(status) => set_status(
-                        &mut siv,
-                        format!("`{label}` exited with {status} in {}", path.display()),
-                    ),
-                    Err(e) => set_status(
-                        &mut siv,
-                        format!("failed to launch `{label}` in {}: {e}", path.display()),
-                    ),
-                }
+                let msg = match result {
+                    Ok(status) if status.success() => {
+                        with_note(format!("back from {key} ({})", path.display()), &run.note)
+                    }
+                    Ok(status) => format!("`{label}` exited with {status} in {}", path.display()),
+                    Err(e) => {
+                        set_status(
+                            &mut siv,
+                            format!("failed to launch `{label}` in {}: {e}", path.display()),
+                        );
+                        continue;
+                    }
+                };
+                set_status(&mut siv, msg.clone());
+                recheck_dispatched(&mut siv, run.dispatched, msg);
             }
         }
     }
@@ -283,6 +286,8 @@ struct PendingRun {
     series: Option<String>,
     /// Appended to the status line, e.g. that the stack only partially applied.
     note: Option<String>,
+    /// Queued reviews the command was opened for, rechecked once it returns.
+    dispatched: Vec<ReviewKey>,
 }
 
 fn with_note(msg: String, note: &Option<String>) -> String {
@@ -324,6 +329,10 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
         .as_ref()
         .and_then(|st| st.get(&key).map(|e| e.url.clone()));
     let note = state.as_ref().and_then(|st| sync::partial_note(st, &key));
+    let dispatched = state
+        .as_ref()
+        .map(|st| sync::dispatched_reviews(st, &key))
+        .unwrap_or_default();
     let series = workspace
         .is_some()
         .then(|| state.as_ref().and_then(|st| workspace_series(st, &key)))
@@ -355,6 +364,7 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
         command,
         series,
         note,
+        dispatched,
     };
     if wait {
         ctx.pending_run = Some(run);
@@ -388,6 +398,47 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
             s,
             format!("failed to launch `{label}` in {}: {e}", run.cwd.display()),
         ),
+    }
+}
+
+/// After a waiting target returns, checks in the background whether the reviews it was opened
+/// for are still waiting on you, and drops the ones that aren't (say, approved from the target)
+/// from the list rather than leaving them until the next sync. `msg` is the status the return set,
+/// extended with what changed.
+fn recheck_dispatched(s: &mut Cursive, keys: Vec<ReviewKey>, msg: String) {
+    let Some(ctx) = s.user_data::<Ctx>() else {
+        return;
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let sources = ctx.sources.clone();
+    let paths = ctx.paths.clone();
+    let handle = ctx.handle.clone();
+    let sink = s.cb_sink().clone();
+    std::thread::spawn(move || {
+        let result = handle.block_on(sync::drop_unrequested(&sources, &paths, &keys));
+        let _ = sink.send(Box::new(move |s| finish_recheck(s, result, msg)));
+    });
+}
+
+fn finish_recheck(s: &mut Cursive, result: Result<(Vec<ReviewKey>, Vec<String>)>, msg: String) {
+    let mut parts = vec![msg];
+    match result {
+        Ok((dropped, errors)) => {
+            if !dropped.is_empty() {
+                let ids: Vec<_> = dropped.iter().map(ToString::to_string).collect();
+                parts.push(format!("no longer requested: {}", ids.join(", ")));
+                reload(s);
+            }
+            if let Some(first) = errors.first() {
+                parts.push(format!("recheck failed for {first}"));
+            }
+        }
+        Err(e) => parts.push(format!("recheck failed: {e:#}")),
+    }
+    if parts.len() > 1 {
+        set_status(s, parts.join(" - "));
     }
 }
 
@@ -1803,6 +1854,7 @@ key = "u"
             command: "echo hello".into(),
             series: Some("a..b".into()),
             note: None,
+            dispatched: Vec::new(),
         };
         let (_, cmd) = build_command(&run);
         assert_eq!(cmd.get_program(), "sh");

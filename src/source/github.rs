@@ -42,6 +42,7 @@ use serde::Deserialize;
 use crate::config::GithubConfig;
 use crate::repo::normalize_url;
 use crate::source::diffstat::{FileChange, format_diffstat, format_summary};
+use crate::source::identity::IdentityCache;
 use crate::source::{
     Checkout, ForkRef, Lifecycle, Queue, RepoRef, Review, ReviewKey, ReviewKind, ReviewSource,
 };
@@ -61,10 +62,13 @@ pub struct GithubSource {
     token: Option<String>,
     base_url: String,
     search_per_page: u32,
+    identity: IdentityCache,
+    /// My login, held for the instance's lifetime (the TUI keeps its sources for the session).
+    login: tokio::sync::OnceCell<String>,
 }
 
 impl GithubSource {
-    pub async fn new(cfg: GithubConfig) -> Result<Self> {
+    pub async fn new(cfg: GithubConfig, identity: IdentityCache) -> Result<Self> {
         let token = resolve_token(&cfg).await?;
         let base_url = cfg
             .api_url
@@ -76,6 +80,8 @@ impl GithubSource {
             token,
             base_url,
             search_per_page: SEARCH_PER_PAGE,
+            identity,
+            login: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -92,7 +98,23 @@ impl GithubSource {
             token,
             base_url,
             search_per_page,
+            identity: IdentityCache::default(),
+            login: tokio::sync::OnceCell::new(),
         }
+    }
+
+    async fn login(&self) -> Result<&str> {
+        let login = self
+            .login
+            .get_or_try_init(|| {
+                self.identity
+                    .get_or_lookup(&self.base_url, self.token.as_deref(), async {
+                        let me: GhUser = self.get_json("/user", &[]).await?;
+                        Ok(me.login)
+                    })
+            })
+            .await?;
+        Ok(login)
     }
 
     fn build_query(&self) -> String {
@@ -312,6 +334,38 @@ impl ReviewSource for GithubSource {
         }
         Ok(out)
     }
+
+    /// Reads each PR's requested reviewers rather than re-running the queue search: the search
+    /// index can trail a just-submitted review. Submitting a review removes you from
+    /// `requested_reviewers`, so a closed PR, or one requesting neither you nor a team, is no longer
+    /// requested. A team request can't be tied to you without checking membership, so it keeps
+    /// the PR (the next sync settles it), as does a failed request.
+    async fn fetch_requested(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+        let login = self.login().await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let (owner, repo, number) = parse_id(id)?;
+            let requested = match self.fetch_pull(&owner, &repo, number).await {
+                Ok(pr) => {
+                    pr.state == "open"
+                        && (pr.requested_reviewers.iter().any(|u| u.login == login)
+                            || pr.requested_teams.iter().any(|t| {
+                                !self
+                                    .cfg
+                                    .ignore_teams
+                                    .contains(&format!("{owner}/{}", t.slug))
+                            }))
+                }
+                Err(e) if e.is::<NotFound>() => false,
+                Err(e) => {
+                    tracing::warn!("checking whether {id} is still requested: {e:#}");
+                    true
+                }
+            };
+            out.push((id.clone(), requested));
+        }
+        Ok(out)
+    }
 }
 
 /// A 404 from the GitHub API, kept distinguishable from other request failures.
@@ -429,6 +483,10 @@ struct PullRequest {
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
     head: PrSide,
     base: PrSide,
+    #[serde(default)]
+    requested_reviewers: Vec<GhUser>,
+    #[serde(default)]
+    requested_teams: Vec<GhTeam>,
     /// Only present on the single-PR fetch (`GET .../pulls/{number}`), not the search results -
     /// see `review_from_pull`.
     additions: u64,
@@ -439,6 +497,11 @@ struct PullRequest {
 #[derive(Deserialize)]
 struct GhUser {
     login: String,
+}
+
+#[derive(Deserialize)]
+struct GhTeam {
+    slug: String,
 }
 
 #[derive(Deserialize)]
@@ -511,6 +574,61 @@ mod tests {
             "deletions": 1,
             "changed_files": 2,
         })
+    }
+
+    #[tokio::test]
+    async fn fetch_requested_reads_requested_reviewers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": "me"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pull = |number: u64, state: &str, users: &[&str], teams: &[&str]| {
+            let mut pr = pull_json("o", "r", number, None);
+            pr["state"] = state.into();
+            pr["requested_reviewers"] = users
+                .iter()
+                .map(|u| serde_json::json!({"login": u}))
+                .collect();
+            pr["requested_teams"] = teams
+                .iter()
+                .map(|t| serde_json::json!({"slug": t}))
+                .collect();
+            pr
+        };
+        for (number, body) in [
+            (1, pull(1, "open", &["me"], &[])),
+            (2, pull(2, "open", &["someone"], &[])),
+            (3, pull(3, "open", &[], &["devs"])),
+            (4, pull(4, "open", &[], &["ignored"])),
+            (5, pull(5, "closed", &["me"], &[])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/pulls/{number}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/6"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let mut c = cfg();
+        c.ignore_teams = vec!["o/ignored".into()];
+        let src = GithubSource::for_test(c, Some("t".into()), server.uri(), SEARCH_PER_PAGE);
+        let ids: Vec<String> = (1..=6).map(|n| format!("o/r/{n}")).collect();
+        let first = src.fetch_requested(&ids).await.unwrap();
+        // A second call reuses the looked-up login (`/user` expects one request).
+        src.fetch_requested(&ids[..1]).await.unwrap();
+
+        let requested: Vec<bool> = first.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(requested, [true, false, true, false, false, false]);
     }
 
     #[tokio::test]

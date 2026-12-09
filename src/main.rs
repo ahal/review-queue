@@ -75,7 +75,9 @@ async fn build_sources(config: &Config, paths: &Paths) -> Result<Vec<Box<dyn Rev
     let mut sources: Vec<Box<dyn ReviewSource>> = Vec::new();
     let identity = IdentityCache::new(paths.identity_cache_file());
     if let Some(cfg) = &config.source.github {
-        sources.push(Box::new(GithubSource::new(cfg.clone()).await?));
+        sources.push(Box::new(
+            GithubSource::new(cfg.clone(), identity.clone()).await?,
+        ));
     }
     if let Some(cfg) = &config.source.moz_phab {
         sources.push(Box::new(

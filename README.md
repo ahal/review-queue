@@ -101,6 +101,9 @@ wait = true                      # default: suspend the TUI until it exits
 Commands get `RQ_REVIEW`, `RQ_SOURCE`, `RQ_ID` and `RQ_URL`, plus `RQ_WORKSPACE` and
 `RQ_SERIES` (the stack's jj revset or git `base..tip`) when run in a workspace.
 
+When a `wait = true` target exits, rq asks the source whether the review and the rest of its stack
+are still waiting on you, and drops any you acted on (say, approved in lrv) without a full sync.
+
 ## License
 
 MPL-2.0
