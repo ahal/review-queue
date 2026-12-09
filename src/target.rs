@@ -25,9 +25,10 @@ pub struct Target {
 }
 
 /// Opens the whole stack, not just the positioned patch; `RQ_SERIES` is always set for
-/// workspace targets, so the `:?` only fires if computing it failed.
+/// workspace targets, so the `:?` only fires if computing it failed. No apostrophes in the
+/// message: bash 3.2 treats one inside `"${...:?...}"` as opening a quote.
 const LRV_COMMAND: &str =
-    r#"exec lrv --series "${RQ_SERIES:?could not determine the stack's range}""#;
+    r#"exec lrv --series "${RQ_SERIES:?could not determine the stack range}""#;
 
 pub fn resolve(cfg: &BTreeMap<String, TargetConfig>) -> Result<Vec<Target>> {
     resolve_with(cfg, on_path("lrv"))
@@ -203,6 +204,10 @@ key = "w"
             &targets[1].action,
             Action::Command { command, workspace: true, wait: true } if command == LRV_COMMAND
         ));
+        assert!(
+            !LRV_COMMAND.contains('\''),
+            "breaks bash 3.2's parsing of ${{...}}"
+        );
 
         // Configuring it offers it even when not found on PATH.
         let targets = configured("[targets.lrv]\nkey = 'v'\ndescription = 'Review'").unwrap();
