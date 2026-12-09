@@ -1391,6 +1391,8 @@ mod tests {
                 fork.to_str().unwrap(),
             ],
         );
+        git(&fork, &["config", "user.name", "test"]);
+        git(&fork, &["config", "user.email", "test@example.com"]);
         git(&fork, &["checkout", "-q", "-b", "feature"]);
         std::fs::write(fork.join("pr.txt"), "pr change\n").unwrap();
         git(&fork, &["add", "pr.txt"]);
