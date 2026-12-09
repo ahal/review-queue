@@ -718,18 +718,27 @@ fn remove_empty_parents(path: &Path, root: &Path) {
 /// `workspaces/`. Older layouts kept `workspaces/` elsewhere in the data dir, so failing that,
 /// whatever follows the last `workspaces` component.
 fn orphan_slug(paths: &Paths, path: &Path) -> String {
+    let slug = |components: &[std::path::Component]| {
+        components
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     if let Ok(rel) = path.strip_prefix(paths.workspaces_dir()) {
-        return rel.to_string_lossy().into_owned();
+        return slug(&rel.components().collect::<Vec<_>>());
     }
     let components: Vec<_> = path.components().collect();
-    let tail = match components
+    match components
         .iter()
         .rposition(|c| c.as_os_str() == "workspaces")
     {
-        Some(i) => components[i + 1..].iter().collect::<PathBuf>(),
-        None => path.file_name().map(PathBuf::from).unwrap_or_default(),
-    };
-    tail.to_string_lossy().into_owned()
+        Some(i) => slug(&components[i + 1..]),
+        None => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 /// Remove one leftover workspace (or, if `ws` doesn't exist, whatever's still registered or

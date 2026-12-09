@@ -769,10 +769,15 @@ mod tests {
             .unwrap();
 
         let residue = vcs.residue(&f.canon).unwrap();
-        assert_eq!(residue.workspaces, vec![ws.canonicalize().unwrap()]);
+        let workspaces: Vec<_> = residue
+            .workspaces
+            .iter()
+            .map(|p| p.canonicalize().unwrap())
+            .collect();
+        assert_eq!(workspaces, vec![ws.canonicalize().unwrap()]);
         assert_eq!(residue.pins.into_iter().collect::<Vec<_>>(), vec!["moz/D8"]);
         assert_eq!(
-            vcs.canonical_repo(&ws).unwrap(),
+            vcs.canonical_repo(&ws).unwrap().canonicalize().unwrap(),
             f.canon.canonicalize().unwrap()
         );
     }

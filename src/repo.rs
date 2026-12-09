@@ -397,6 +397,8 @@ fn clone_repo(url: &str, dest: &Path) -> Result<()> {
 /// `ssh://git@github.com/o/r` all compare equal, as `host/owner/repo`.
 pub fn normalize_url(url: &str) -> String {
     let url = url.trim().trim_end_matches(".git");
+    #[cfg(windows)]
+    let url = &without_drive_colon(&url.replace('\\', "/"));
 
     // scp-like syntax: git@host:owner/repo
     if let Some((host_part, path_part)) = url.split_once(':')
@@ -415,6 +417,21 @@ pub fn normalize_url(url: &str) -> String {
     }
 
     url.trim_matches('/').to_string()
+}
+
+/// `C:/a` as `C/a` (also inside `file:///C:/a`), so a local origin's name stays relative and
+/// `repos/{name}` can't resolve to the origin itself.
+#[cfg(windows)]
+fn without_drive_colon(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let path = url[start..].trim_start_matches('/');
+    let at = url.len() - path.len();
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}{}", &url[..at + 1], &url[at + 2..])
+        }
+        _ => url.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +461,19 @@ mod tests {
         let registry = Registry::load(&paths.repos_file()).unwrap();
         assert!(registry.repos.contains_key("example.com/a"));
         assert!(registry.repos.contains_key("example.com/b"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_windows_local_paths_to_relative_names() {
+        assert_eq!(normalize_url(r"C:\src\repo"), "C/src/repo");
+        assert_eq!(normalize_url("C:/src/repo.git"), "C/src/repo");
+        assert_eq!(normalize_url("file:///C:/src/repo"), "C/src/repo");
+        assert_eq!(normalize_url(r"\\server\share\repo"), "server/share/repo");
+        assert_eq!(
+            normalize_url("git@github.com:mozilla-firefox/firefox.git"),
+            "github.com/mozilla-firefox/firefox"
+        );
     }
 
     #[test]
