@@ -83,6 +83,16 @@ pub struct SourcesConfig {
     pub moz_phab: Option<MozPhabConfig>,
 }
 
+impl SourcesConfig {
+    /// With no source configured at all, use every source with its defaults.
+    fn default_if_empty(&mut self) {
+        if self.github.is_none() && self.moz_phab.is_none() {
+            self.github = Some(GithubConfig::default());
+            self.moz_phab = Some(MozPhabConfig::default());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MozPhabConfig {
     pub url: String,
@@ -92,6 +102,19 @@ pub struct MozPhabConfig {
     pub token_cmd: Option<String>,
     #[serde(default = "default_true")]
     pub include_groups: bool,
+}
+
+pub const DEFAULT_PHAB_URL: &str = "https://phabricator.services.mozilla.com";
+
+impl Default for MozPhabConfig {
+    fn default() -> Self {
+        Self {
+            url: DEFAULT_PHAB_URL.to_string(),
+            token: None,
+            token_cmd: None,
+            include_groups: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,7 +186,9 @@ impl Default for Config {
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Self::default());
+            let mut config = Self::default();
+            config.source.default_if_empty();
+            return Ok(config);
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -176,6 +201,7 @@ impl Config {
             toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
 
         crate::target::resolve(&config.targets)?;
+        config.source.default_if_empty();
         config.data_dir = config.data_dir.map(|p| expand_tilde(&p));
         config.workdir = config.workdir.map(|p| expand_tilde(&p));
         Ok(config)
@@ -311,11 +337,33 @@ keys = "v"
     }
 
     #[test]
-    fn missing_file_is_empty_config() {
+    fn missing_file_is_default_config() {
         let cfg = Config::load(std::path::Path::new("/nonexistent/config.toml")).unwrap();
-        assert!(cfg.source.github.is_none());
-        assert!(cfg.source.moz_phab.is_none());
+        assert!(cfg.source.github.is_some());
+        assert_eq!(cfg.source.moz_phab.unwrap().url, DEFAULT_PHAB_URL);
         assert!(cfg.workdir.is_none());
+    }
+
+    #[test]
+    fn no_sources_defaults_to_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "workdir = \"~/dev\"").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.source.github.is_some());
+        let phab = cfg.source.moz_phab.unwrap();
+        assert_eq!(phab.url, DEFAULT_PHAB_URL);
+        assert!(phab.include_groups);
+    }
+
+    #[test]
+    fn configured_sources_are_not_defaulted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[source.github]").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.source.github.is_some());
+        assert!(cfg.source.moz_phab.is_none());
     }
 
     #[test]
