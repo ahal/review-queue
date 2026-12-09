@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(name = "rq", version, about = "Track and check out your code reviews")]
 pub struct Cli {
-    /// Path to config.toml (default: XDG config dir)
+    /// Path to config.toml [default: `$XDG_CONFIG_HOME/review-queue/config.toml` on Linux,
+    /// `~/Library/Application Support/review-queue/config.toml` on macOS]
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 

@@ -48,13 +48,19 @@ into its workspace (needs `jq` and `fzf`).
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/review-queue/config.toml`, or pass `--config`. All keys are optional.
+`config.toml` lives in the platform's config directory, or pass `--config`. All keys are optional,
+and a missing file means all defaults.
+
+| Platform | Config file                                               | Data (`data_dir`)                                |
+| -------- | --------------------------------------------------------- | ------------------------------------------------ |
+| Linux    | `$XDG_CONFIG_HOME/review-queue/config.toml` (`~/.config`) | `$XDG_DATA_HOME/review-queue` (`~/.local/share`) |
+| macOS    | `~/Library/Application Support/review-queue/config.toml`  | `~/Library/Application Support/review-queue`     |
 
 ```toml
 workdir = "~/dev"           # existing checkouts here are used instead of cloning
 # auto_clone = true         # clone missing repos without asking
 # auto_workspace = true     # sync creates a workspace for every queued review
-# data_dir = "~/.local/share/review-queue"
+# data_dir = "~/.local/share/review-queue"  # default: see the table above
 
 [source.github]
 # token / token_cmd; falls back to $GITHUB_TOKEN, then `gh auth token`

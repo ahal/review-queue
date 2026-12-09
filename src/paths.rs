@@ -1,8 +1,9 @@
-//! XDG path resolution for config and data directories.
+//! Platform path resolution for config and data directories, via `directories::ProjectDirs`:
+//! XDG on Linux, `~/Library/Application Support/review-queue/` (for both) on macOS.
 //!
 //! Layout:
-//! - config: `$XDG_CONFIG_HOME/review-queue/config.toml`
-//! - data: `$XDG_DATA_HOME/review-queue/` — state.json, repos.json, sync.lock, workdir.json (the
+//! - config: `{config_dir}/config.toml`
+//! - data: `{data_dir}/` — state.json, repos.json, sync.lock, workdir.json (the
 //!   `crate::workdir` scan cache), phab-diffstats.json (Phabricator diffstat cache), `repos/` (every tool-managed canonical clone, keyed by its
 //!   normalized URL - discovered repos live wherever the user's workdir put them instead), and
 //!   `workspaces/{id}` (every review's workspace, independent of where its canonical repo lives;
