@@ -27,8 +27,11 @@ pub struct Target {
 /// Opens the whole stack, not just the positioned patch; `RQ_SERIES` is always set for
 /// workspace targets, so the `:?` only fires if computing it failed. No apostrophes in the
 /// message: bash 3.2 treats one inside `"${...:?...}"` as opening a quote.
+#[cfg(unix)]
 const LRV_COMMAND: &str =
     r#"exec lrv --series "${RQ_SERIES:?could not determine the stack range}""#;
+#[cfg(windows)]
+const LRV_COMMAND: &str = r#"if not defined RQ_SERIES (echo could not determine the stack range 1>&2 & exit /b 1) else lrv --series "%RQ_SERIES:"=\"%""#;
 
 pub fn resolve(cfg: &BTreeMap<String, TargetConfig>) -> Result<Vec<Target>> {
     resolve_with(cfg, on_path("lrv"))
@@ -123,13 +126,19 @@ pub(crate) fn resolve_with(cfg: &BTreeMap<String, TargetConfig>, lrv: bool) -> R
 
 /// Whether an executable named `name` is on `PATH`.
 fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| is_executable(&dir.join(name))))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            std::fs::metadata(dir.join(name))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
-    })
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(windows)]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.with_extension("exe").is_file()
 }
 
 #[cfg(test)]
@@ -223,6 +232,35 @@ key = "w"
         ));
 
         assert!(configured("[targets.lrv]\nwait = false").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lrv_command_needs_the_series() {
+        let out = crate::command::command_line(LRV_COMMAND)
+            .env_remove("RQ_SERIES")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("could not determine the stack range")
+        );
+
+        let echo = LRV_COMMAND.replace("else lrv", "else echo lrv");
+        for (series, line) in [
+            ("abc..def", r#"lrv --series "abc..def""#),
+            (
+                r#"trunk()..(@-:: & bookmarks(glob:"review-queue/phab/D1/*"))"#,
+                r#"lrv --series "trunk()..(@-:: & bookmarks(glob:\"review-queue/phab/D1/*\"))""#,
+            ),
+        ] {
+            let out = crate::command::command_line(&echo)
+                .env("RQ_SERIES", series)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), line);
+        }
     }
 
     #[test]

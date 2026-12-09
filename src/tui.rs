@@ -21,7 +21,6 @@
 //! (under `sync.lock`), then reloads the list from `state.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -222,7 +221,7 @@ pub fn run(
 fn run_event_loop(mut siv: Cursive) -> Result<()> {
     enum Outcome {
         Quit,
-        RunTarget(PendingRun),
+        RunTarget(Box<PendingRun>),
     }
 
     loop {
@@ -236,7 +235,7 @@ fn run_event_loop(mut siv: Cursive) -> Result<()> {
                     .user_data::<Ctx>()
                     .and_then(|ctx| ctx.pending_run.take())
                 {
-                    break Outcome::RunTarget(run);
+                    break Outcome::RunTarget(Box::new(run));
                 }
                 if !runner.is_running() {
                     break Outcome::Quit;
@@ -294,8 +293,7 @@ fn with_note(msg: String, note: &Option<String>) -> String {
 
 /// Builds a target command with the review's environment.
 fn build_command(run: &PendingRun) -> (String, std::process::Command) {
-    let mut cmd = std::process::Command::new("sh");
-    cmd.args(["-c", &run.command]);
+    let mut cmd = crate::command::command_line(&run.command);
     cmd.current_dir(&run.cwd)
         .env("RQ_REVIEW", run.key.slug())
         .env("RQ_SOURCE", &run.key.source)
@@ -363,9 +361,8 @@ fn launch(s: &mut Cursive, key: ReviewKey, workspace: Option<PathBuf>, idx: usiz
     let (label, mut cmd) = build_command(&run);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        // Own process group, so a Ctrl-C aimed at rq doesn't also hit the command.
-        .process_group(0);
+        .stderr(std::process::Stdio::null());
+    crate::command::detach(&mut cmd);
     match cmd.spawn() {
         Ok(mut child) => {
             set_status(
@@ -1805,8 +1802,19 @@ key = "u"
             note: None,
         };
         let (_, cmd) = build_command(&run);
-        assert_eq!(cmd.get_program(), "sh");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-c", "echo hello"]);
+        #[cfg(unix)]
+        {
+            assert_eq!(cmd.get_program(), "sh");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-c", "echo hello"]);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(cmd.get_program(), "cmd");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                ["/S", "/C", "\"echo hello\""]
+            );
+        }
         assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new("/tmp")));
         let vars: BTreeMap<_, _> = cmd
             .get_envs()

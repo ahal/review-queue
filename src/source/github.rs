@@ -332,9 +332,7 @@ async fn resolve_token(cfg: &GithubConfig) -> Result<Option<String>> {
         return Ok(Some(t.clone()));
     }
     if let Some(cmd) = &cfg.token_cmd {
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
+        let out = tokio::process::Command::from(crate::command::command_line(cmd))
             .output()
             .await
             .with_context(|| format!("running token_cmd `{cmd}`"))?;

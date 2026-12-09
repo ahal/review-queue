@@ -6,7 +6,8 @@ use clap::{Parser, Subcommand};
 #[command(name = "rq", version, about = "Track and check out your code reviews")]
 pub struct Cli {
     /// Path to config.toml [default: `$XDG_CONFIG_HOME/review-queue/config.toml` on Linux,
-    /// `~/Library/Application Support/review-queue/config.toml` on macOS]
+    /// `~/Library/Application Support/review-queue/config.toml` on macOS,
+    /// `%LOCALAPPDATA%\review-queue\config\config.toml` on Windows]
     #[arg(long, global = true, env = "RQ_CONFIG")]
     pub config: Option<PathBuf>,
 

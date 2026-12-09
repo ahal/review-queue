@@ -854,9 +854,7 @@ async fn resolve_token(cfg: &MozPhabConfig) -> Result<Option<String>> {
         return Ok(Some(t.clone()));
     }
     if let Some(cmd) = &cfg.token_cmd {
-        let out = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
+        let out = tokio::process::Command::from(crate::command::command_line(cmd))
             .output()
             .await
             .with_context(|| format!("running token_cmd `{cmd}`"))?;
@@ -872,6 +870,10 @@ async fn resolve_token(cfg: &MozPhabConfig) -> Result<Option<String>> {
         }
     }
     if let Some(base_dirs) = directories::BaseDirs::new() {
+        // moz-phab keeps it in %APPDATA% on Windows.
+        #[cfg(windows)]
+        let arcrc_path = base_dirs.config_dir().join(".arcrc");
+        #[cfg(not(windows))]
         let arcrc_path = base_dirs.home_dir().join(".arcrc");
         if let Ok(text) = std::fs::read_to_string(&arcrc_path)
             && let Ok(value) = serde_json::from_str::<Value>(&text)
