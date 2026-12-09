@@ -9,6 +9,8 @@ out as git worktrees or jj workspaces.
 cargo install review-queue
 ```
 
+Runs on Linux and macOS for now.
+
 Phabricator support needs [`moz-phab`](https://github.com/mozilla-conduit/review).
 
 ## Usage
