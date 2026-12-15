@@ -59,7 +59,7 @@ pub(crate) fn resolve_with(cfg: &BTreeMap<String, TargetConfig>, lrv: bool) -> R
     for (id, config) in cfg {
         let target = if let Some(idx) = targets.iter().position(|t| t.id == *id) {
             let target = &mut targets[idx];
-            match (&config.command, &target.action) {
+            match (&config.command, &mut target.action) {
                 // A command replaces the built-in lrv invocation wholesale.
                 (Some(command), Action::Command { .. }) => {
                     target.action = Action::Command {
@@ -68,7 +68,21 @@ pub(crate) fn resolve_with(cfg: &BTreeMap<String, TargetConfig>, lrv: bool) -> R
                         wait: config.wait,
                     };
                 }
-                _ if config.has_command_options => {
+                // Without one, only `wait` can be tuned: the built-in invocation needs the
+                // workspace (for `RQ_SERIES`).
+                (None, Action::Command { wait, .. }) => {
+                    if config.explicit_workspace {
+                        bail!("built-in target `{id}` only allows workspace with a command");
+                    }
+                    if config.explicit_wait {
+                        *wait = config.wait;
+                    }
+                }
+                (_, Action::Browser)
+                    if config.command.is_some()
+                        || config.explicit_workspace
+                        || config.explicit_wait =>
+                {
                     bail!("built-in target `{id}` only allows description and key");
                 }
                 _ => {}
@@ -222,7 +236,14 @@ key = "w"
             Action::Command { command, workspace: true, wait: false } if command == "lrv"
         ));
 
-        assert!(configured("[targets.lrv]\nwait = false").is_err());
+        // `wait` can be tuned without replacing the command; `workspace` can't.
+        let targets = configured("[targets.lrv]\nwait = false").unwrap();
+        assert!(matches!(
+            &targets[1].action,
+            Action::Command { command, workspace: true, wait: false } if command == LRV_COMMAND
+        ));
+        assert!(configured("[targets.lrv]\nworkspace = true").is_err());
+        assert!(configured("[targets.lrv]\nworkspace = false\nwait = false").is_err());
     }
 
     #[test]

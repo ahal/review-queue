@@ -85,7 +85,8 @@ url = "https://phabricator.services.mozilla.com"
 
 Enter opens a picker of targets. `browser` is built in, and so is `lrv` when
 [`lrv`](https://github.com/padenot/lrv) is on `PATH` (it opens the whole stack). Both accept only
-`description` and `key`; `lrv` also accepts `command`. Add your own:
+`description` and `key`; `lrv` also accepts `wait`, and `command` (with `workspace`) to replace
+its invocation. Add your own:
 
 ```toml
 [targets.lrv]

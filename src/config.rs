@@ -39,9 +39,12 @@ pub struct TargetConfig {
     pub key: Option<String>,
     pub workspace: bool,
     pub wait: bool,
-    // Built-ins must reject explicit workspace/wait fields, even when set to their defaults.
+    // Built-ins must reject explicit workspace/wait fields they don't support, even when set to
+    // their defaults.
     #[serde(skip)]
-    pub(crate) has_command_options: bool,
+    pub(crate) explicit_workspace: bool,
+    #[serde(skip)]
+    pub(crate) explicit_wait: bool,
 }
 
 #[derive(Deserialize)]
@@ -57,9 +60,8 @@ struct RawTargetConfig {
 impl From<RawTargetConfig> for TargetConfig {
     fn from(raw: RawTargetConfig) -> Self {
         Self {
-            has_command_options: raw.command.is_some()
-                || raw.workspace.is_some()
-                || raw.wait.is_some(),
+            explicit_workspace: raw.workspace.is_some(),
+            explicit_wait: raw.wait.is_some(),
             description: raw.description,
             command: raw.command,
             key: raw.key,
