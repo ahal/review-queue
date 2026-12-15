@@ -61,6 +61,15 @@ the ones listed.
 | macOS    | `~/Library/Application Support/review-queue/config.toml`  | `~/Library/Application Support/review-queue`     |
 | Windows  | `%LOCALAPPDATA%/review-queue/config/config.toml`          | `%LOCALAPPDATA%/review-queue/data`               |
 
+Note for Windows users: Windows limits paths to 260 characters by default.
+Our default location for repo paths can overrun this -- as of the time of this
+writing, the longest path in mozilla-central is 214 characters.  Set `data_dir`
+to a shorter path if `rq` shows an error about path length.  Write it with
+forward slashes (`data_dir = "C:/rq"`) or single quotes (`data_dir = 'C:\rq'`),
+since TOML reads a backslash inside double quotes as an escape.  Be conscious of
+permissions for paths you use.  For example, remember that the drive root
+folder is typically accessible by all users on the machine.
+
 ```toml
 workdir = "~/dev"           # existing checkouts here are used instead of cloning
 # auto_clone = true         # clone missing repos without asking

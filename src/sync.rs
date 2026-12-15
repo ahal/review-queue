@@ -1014,6 +1014,8 @@ pub(crate) async fn fetch_local_with_wait(
                 name: String::new(),
             }
         } else {
+            #[cfg(windows)]
+            repo_store.check_clone_paths_under(paths.workspace_dir(&stack_id));
             repo_store.resolve(&tip.repo, on_missing)?
         };
         let _repo = LockGuard::repo(paths, &canon.path)?;

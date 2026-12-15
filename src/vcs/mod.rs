@@ -121,6 +121,31 @@ pub(crate) fn parse_commit_records(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// How to get past Windows' path length limit, for errors about it.
+#[cfg(windows)]
+pub(crate) const LONG_PATH_ADVICE: &str = "Paths are limited to 260 characters. Set `data_dir` \
+     in %LOCALAPPDATA%\\review-queue\\config\\config.toml to a short directory such as `C:/rq`. \
+     (`git config --global core.longpaths true` also gets git past this, but other programs may \
+     be unable to open those files.)";
+
+/// `stderr` with git's per-file "Filename too long" errors (which mozilla-central produces
+/// thousands of on Windows), folded into a count and a message about fixes.
+#[cfg(windows)]
+pub(crate) fn explain_long_paths(stderr: &str) -> String {
+    let (long, other): (Vec<&str>, Vec<&str>) = stderr
+        .lines()
+        .partition(|line| line.contains("Filename too long"));
+    if long.is_empty() {
+        return stderr.to_string();
+    }
+    let mut lines = vec![format!(
+        "{} paths are too long for Windows. {LONG_PATH_ADVICE}",
+        long.len()
+    )];
+    lines.extend(other.iter().map(|line| line.to_string()));
+    lines.join("\n")
+}
+
 /// Render a child process's captured output as plain text. Progress spinners (like moz-phab's)
 /// redraw in place with `\r`, `\b` and ANSI escapes, which is just garbage once captured: apply
 /// the overwrites, drop escape sequences and other control characters.
@@ -191,5 +216,27 @@ mod clean_output_tests {
     fn applies_overwrites_and_strips_escapes() {
         let raw = b"Starting up..  -\x08\\\x08|\nFetching\rDone!!!!\n\x1b[31mred\x1b[0m\n";
         assert_eq!(clean_output(raw), "Starting up..  |\nDone!!!!\nred");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod explain_long_paths_tests {
+    use super::{LONG_PATH_ADVICE, explain_long_paths};
+
+    #[test]
+    fn folds_filename_too_long_errors_into_one_line() {
+        let stderr = "Preparing worktree (detached HEAD abc1234)\n\
+                      error: unable to create file a/b.txt: Filename too long\n\
+                      error: unable to create file a/c.txt: Filename too long\n\
+                      fatal: Could not reset index file to revision 'HEAD'.";
+        assert_eq!(
+            explain_long_paths(stderr),
+            format!(
+                "2 paths are too long for Windows. {LONG_PATH_ADVICE}\n\
+                 Preparing worktree (detached HEAD abc1234)\n\
+                 fatal: Could not reset index file to revision 'HEAD'."
+            )
+        );
+        assert_eq!(explain_long_paths("fatal: other"), "fatal: other");
     }
 }
