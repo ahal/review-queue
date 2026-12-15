@@ -365,7 +365,14 @@ fn clone_repo(url: &str, dest: &Path) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let output = std::process::Command::new("git")
-        .args(["clone", "--filter=blob:none", url, &dest.to_string_lossy()])
+        // Workspaces are worktrees with their own checkouts; this clone's would go unused.
+        .args([
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            url,
+            &dest.to_string_lossy(),
+        ])
         // Never block `rq sync` on an interactive credential prompt; fail instead.
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -656,7 +663,9 @@ mod tests {
         git(&upstream, &["init", "-q", "-b", "main"]);
         git(&upstream, &["config", "user.name", "test"]);
         git(&upstream, &["config", "user.email", "test@example.com"]);
-        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        std::fs::write(upstream.join("README.md"), "hello\n").unwrap();
+        git(&upstream, &["add", "README.md"]);
+        git(&upstream, &["commit", "-q", "-m", "base"]);
 
         let paths = paths_in(tmp.path());
         let config = Config::default();
@@ -666,6 +675,7 @@ mod tests {
         let canon1 = store.resolve(&repo_ref(&[&url]), OnMissing::Clone).unwrap();
         assert_eq!(canon1.vcs, VcsKind::Git);
         assert!(canon1.path.join(".git").exists());
+        assert!(!canon1.path.join("README.md").exists());
         store.save().unwrap();
 
         // A fresh store (simulating a later `rq sync` run) reuses the registered clone rather
