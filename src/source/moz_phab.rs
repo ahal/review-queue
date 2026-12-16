@@ -38,10 +38,11 @@
 //! to trip Phabricator's rate limit on. Now:
 //! - Repos: one `diffusion.repository.search {constraints:{phids:[...]}}` over every distinct
 //!   `repositoryPHID` among actionable revisions (`repo_refs_for`).
-//! - Stacks: `resolve_stacks` walks every actionable revision's parent chain in lockstep, one
-//!   `edge.search` + `differential.revision.search` pair *per depth level* covering every stack
-//!   still in flight, instead of per revision. A 20-revision queue with 3-deep stacks now costs
-//!   ~1 (repos) + 3*2 (stack levels) calls instead of ~20 + 20*(1+2*3).
+//! - Stacks: `resolve_stacks` walks every actionable revision's parent chain together, one
+//!   `edge.search` + `differential.revision.search` pair per round covering every stack still in
+//!   flight, instead of per revision. Parents that are themselves in the queue are followed
+//!   without another lookup, so a round is only needed per ancestor *outside* the queue: a
+//!   20-revision stack that's entirely in the queue costs one round, not twenty.
 //! - Diffstats: `diff_stats_for` resolves every actionable revision's `diffPHID` through one
 //!   batched `differential.diff.search` call, then fetches each resulting diff's raw text via
 //!   `differential.getrawdiff` - unlike the above, this one *is* one call per revision, since
@@ -58,8 +59,8 @@
 //! `edge.search`, same as before), not diff ids - `moz-phab` re-resolves the live diff/base
 //! itself on every invocation regardless of what we pass it, so this only needs to answer "has
 //! anything about this stack changed since we last synced," and `dateModified` answers that with
-//! zero extra Conduit calls beyond the stack walk we're already doing (`resolve_stacks`' own
-//! `differential.revision.search` calls already return it).
+//! zero extra Conduit calls: the queue fetch returns it for revisions in the queue, and
+//! `resolve_stacks`' own `differential.revision.search` calls return it for the rest.
 //!
 //! # Checkout
 //!
@@ -110,7 +111,7 @@
 //! response at all is also treated as `Resolved`, so a review that's vanished (e.g. lost access)
 //! doesn't linger forever.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -246,87 +247,93 @@ impl MozPhabSource {
         Ok(out)
     }
 
-    /// Batch stack resolution: walks every seed's parent chain in lockstep, one `edge.search` +
-    /// `differential.revision.search` pair *per depth level* covering every stack still in
-    /// flight, rather than one pair per stack. See the module docs for why this matters (it's
-    /// what keeps `fetch_queue`'s Conduit call count independent of queue size). Each seed is
-    /// keyed by its own `revision_id` in the returned map. Stops each chain at (and excludes) its
-    /// first closed ancestor - its content is already part of the base. Used only for `version`
-    /// tracking now; `moz-phab patch` does its own, more capable stack walk for the actual
-    /// checkout.
-    async fn resolve_stacks(
+    /// Each seed's stack, keyed by the seed's `revision_id`: its open ancestors bottom-first,
+    /// ending with the seed itself. Stops each chain at (and excludes) its first closed
+    /// ancestor, whose content is already part of the base. Used only for `version` tracking
+    /// now; `moz-phab patch` does its own, more capable stack walk for the actual checkout.
+    ///
+    /// Every chain still in flight is walked together, one `edge.search` +
+    /// `differential.revision.search` pair per round, rather than one pair per stack. A parent
+    /// that is itself a seed, or was already fetched for another chain, isn't looked up again,
+    /// so a stack whose revisions are all in the queue resolves in one round however deep it
+    /// is. See the module docs for why this matters.
+    async fn resolve_stacks<'a>(
         &self,
-        seeds: Vec<StackMember>,
+        seeds: impl IntoIterator<Item = &'a RevisionItem>,
     ) -> Result<HashMap<u64, Vec<StackMember>>> {
+        // Every revision looked up so far: `None` for one that's closed, or that the search
+        // didn't return.
+        let mut member_of: HashMap<String, Option<StackMember>> = HashMap::new();
+        // `None` for a revision with no parent.
+        let mut parent_of: HashMap<String, Option<String>> = HashMap::new();
         let mut chains: HashMap<u64, Vec<StackMember>> = HashMap::new();
-        let mut current_phid: HashMap<u64, String> = HashMap::new();
         for seed in seeds {
-            current_phid.insert(seed.revision_id, seed.revision_phid.clone());
-            chains.insert(seed.revision_id, vec![seed]);
+            member_of.insert(seed.phid.clone(), open_member(seed));
+            chains.insert(seed.id, vec![StackMember::from(seed)]);
         }
+        let mut in_flight: Vec<u64> = chains.keys().copied().collect();
 
+        // Each round follows at least one more ancestor outside the queue, so this caps how
+        // deep a stack can go. Cycles are stopped by `extend_chain` instead.
         for _ in 0..50 {
-            // safety valve against an unexpected cycle
-            if current_phid.is_empty() {
+            let tips: BTreeSet<String> = in_flight
+                .iter()
+                .map(|id| chains[id].last().unwrap().revision_phid.clone())
+                .collect();
+
+            let unsearched: BTreeSet<String> = tips
+                .iter()
+                .filter(|phid| !parent_of.contains_key(*phid))
+                .cloned()
+                .collect();
+            if !unsearched.is_empty() {
+                let edges: Vec<EdgeItem> = self
+                    .search_all(
+                        "edge.search",
+                        json!({"sourcePHIDs": unsearched, "types": ["revision.parent"]}),
+                    )
+                    .await?;
+                let mut found: HashMap<String, String> = HashMap::new();
+                for edge in edges {
+                    found
+                        .entry(edge.source_phid)
+                        .or_insert(edge.destination_phid);
+                }
+                for phid in unsearched {
+                    let parent = found.remove(&phid);
+                    parent_of.insert(phid, parent);
+                }
+            }
+
+            let unfetched: BTreeSet<String> = tips
+                .iter()
+                .filter_map(|phid| parent_of[phid].clone())
+                .filter(|parent| !member_of.contains_key(parent))
+                .collect();
+            if !unfetched.is_empty() {
+                let parents: Vec<RevisionItem> = self
+                    .search_all(
+                        "differential.revision.search",
+                        json!({"constraints": {"phids": unfetched}}),
+                    )
+                    .await?;
+                for phid in &unfetched {
+                    member_of.insert(phid.clone(), None);
+                }
+                for parent in parents {
+                    if unfetched.contains(&parent.phid) {
+                        member_of.insert(parent.phid.clone(), open_member(&parent));
+                    }
+                }
+            }
+
+            in_flight.retain(|id| {
+                let chain = chains.get_mut(id).unwrap();
+                extend_chain(chain, &parent_of, &member_of) == ChainEnd::NeedsLookup
+            });
+            if in_flight.is_empty() {
                 break;
             }
-            let phids: Vec<String> = current_phid
-                .values()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let edges: Vec<EdgeItem> = self
-                .search_all(
-                    "edge.search",
-                    json!({"sourcePHIDs": phids, "types": ["revision.parent"]}),
-                )
-                .await?;
-            let mut parent_of: HashMap<String, String> = HashMap::new();
-            for edge in edges {
-                parent_of
-                    .entry(edge.source_phid)
-                    .or_insert(edge.destination_phid);
-            }
-
-            let parent_phids: Vec<String> = current_phid
-                .values()
-                .filter_map(|phid| parent_of.get(phid).cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let parents: HashMap<String, RevisionItem> = if parent_phids.is_empty() {
-                HashMap::new()
-            } else {
-                self.search_all::<RevisionItem>(
-                    "differential.revision.search",
-                    json!({"constraints": {"phids": parent_phids}}),
-                )
-                .await?
-                .into_iter()
-                .map(|r| (r.phid.clone(), r))
-                .collect()
-            };
-
-            let mut next_current = HashMap::new();
-            for (revision_id, phid) in current_phid {
-                let Some(parent_phid) = parent_of.get(&phid) else {
-                    continue; // no parent edge; this stack is done
-                };
-                let Some(parent) = parents.get(parent_phid) else {
-                    continue; // parent vanished; stop here
-                };
-                if is_closed(&parent.fields.status.value) {
-                    continue; // landed/abandoned ancestor already part of the base
-                }
-                chains.get_mut(&revision_id).unwrap().push(StackMember {
-                    revision_id: parent.id,
-                    revision_phid: parent.phid.clone(),
-                    date_modified: parent.fields.date_modified.unwrap_or(0),
-                });
-                next_current.insert(revision_id, parent.phid.clone());
-            }
-            current_phid = next_current;
         }
 
         for chain in chains.values_mut() {
@@ -450,12 +457,7 @@ impl MozPhabSource {
             .into_iter()
             .next()
             .with_context(|| format!("revision D{revision_id} not found"))?;
-        let seed = StackMember {
-            revision_id: start.id,
-            revision_phid: start.phid,
-            date_modified: start.fields.date_modified.unwrap_or(0),
-        };
-        let mut chains = self.resolve_stacks(vec![seed]).await?;
+        let mut chains = self.resolve_stacks([&start]).await?;
         Ok(chains.remove(&revision_id).unwrap_or_default())
     }
 
@@ -642,15 +644,9 @@ impl ReviewSource for MozPhabSource {
             .collect();
         let repos = self.repo_refs_for(&repo_phids).await?;
 
-        let seeds: Vec<StackMember> = candidates
-            .iter()
-            .map(|(rev, _, _)| StackMember {
-                revision_id: rev.id,
-                revision_phid: rev.phid.clone(),
-                date_modified: rev.fields.date_modified.unwrap_or(0),
-            })
-            .collect();
-        let mut stacks = self.resolve_stacks(seeds).await?;
+        let mut stacks = self
+            .resolve_stacks(candidates.iter().map(|(rev, _, _)| rev))
+            .await?;
         let diff_stats = self
             .diff_stats_for(candidates.iter().map(|(rev, _, _)| rev))
             .await?;
@@ -929,14 +925,62 @@ fn flatten_into(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
-// `revision_id`/`revision_phid` are read by tests (asserting exactly which revisions ended up in
-// the stack) but not by `fetch_queue` itself, which only needs `date_modified` now that the
-// stack walk no longer feeds checkout building.
-#[allow(dead_code)]
+#[derive(Clone)]
 struct StackMember {
     revision_id: u64,
     revision_phid: String,
     date_modified: i64,
+}
+
+impl From<&RevisionItem> for StackMember {
+    fn from(rev: &RevisionItem) -> Self {
+        StackMember {
+            revision_id: rev.id,
+            revision_phid: rev.phid.clone(),
+            date_modified: rev.fields.date_modified.unwrap_or(0),
+        }
+    }
+}
+
+/// `rev` as a stack member, or `None` if it's closed and so already part of the base.
+fn open_member(rev: &RevisionItem) -> Option<StackMember> {
+    (!is_closed(&rev.fields.status.value)).then(|| StackMember::from(rev))
+}
+
+#[derive(Debug, PartialEq)]
+enum ChainEnd {
+    /// At the root, or at a missing, closed or repeated parent.
+    Complete,
+    /// At a parent edge or revision that hasn't been looked up yet.
+    NeedsLookup,
+}
+
+/// Walk `chain` up through the parents looked up so far, as far as they go.
+fn extend_chain(
+    chain: &mut Vec<StackMember>,
+    parent_of: &HashMap<String, Option<String>>,
+    member_of: &HashMap<String, Option<StackMember>>,
+) -> ChainEnd {
+    loop {
+        let tip = &chain.last().unwrap().revision_phid;
+        let parent = match parent_of.get(tip) {
+            None => return ChainEnd::NeedsLookup,
+            Some(None) => return ChainEnd::Complete,
+            Some(Some(parent)) => parent,
+        };
+        let member = match member_of.get(parent) {
+            None => return ChainEnd::NeedsLookup,
+            Some(None) => return ChainEnd::Complete,
+            Some(Some(member)) => member,
+        };
+        if chain
+            .iter()
+            .any(|m| m.revision_phid == member.revision_phid)
+        {
+            return ChainEnd::Complete;
+        }
+        chain.push(member.clone());
+    }
 }
 
 #[derive(Deserialize)]
@@ -1408,6 +1452,124 @@ mod tests {
         );
         assert_eq!(stack[0].revision_id, 2);
         assert_eq!(stack[0].date_modified, 200);
+    }
+
+    fn revision_json(id: u64, status: &str) -> Value {
+        json!({
+            "id": id, "phid": format!("PHID-DREV-{id}"),
+            "fields": {"title": format!("D{id}"), "authorPHID": "a", "status": {"value": status}, "repositoryPHID": null, "dateModified": id},
+        })
+    }
+
+    fn revision_item(id: u64, status: &str) -> RevisionItem {
+        serde_json::from_value(revision_json(id, status)).unwrap()
+    }
+
+    /// A stack whose revisions are all being resolved must take one `edge.search`, however deep
+    /// it is, plus one `differential.revision.search` for the parent below it. Nothing returns
+    /// D1-D3 from a search, so a walk that looks them up again ends their stacks early.
+    #[tokio::test]
+    async fn resolve_stacks_follows_parents_among_the_seeds_without_more_lookups() {
+        let server = MockServer::start().await;
+        // D4 -> D3 -> D2 -> D1 -> D0, where D0 has landed.
+        Mock::given(method("POST"))
+            .and(path("/api/edge.search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(
+                &(1..=4)
+                    .map(|id| {
+                        json!({"sourcePHID": format!("PHID-DREV-{id}"), "destinationPHID": format!("PHID-DREV-{}", id - 1)})
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/differential.revision.search"))
+            .and(body_string_contains("constraints%5Bphids%5D%5B0%5D=PHID-DREV-0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[json!({
+                "id": 0, "phid": "PHID-DREV-0", "fields": {"title": "D0", "authorPHID": "a", "status": {"value": "published"}, "repositoryPHID": null, "dateModified": 0},
+            })])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let seeds: Vec<RevisionItem> = (1..=4)
+            .map(|id| revision_item(id, "needs-review"))
+            .collect();
+        let src = MozPhabSource::for_test(cfg(&server.uri()), Some("t".into()));
+        let stacks = src.resolve_stacks(&seeds).await.unwrap();
+
+        for id in 1..=4 {
+            let ids: Vec<u64> = stacks[&id].iter().map(|m| m.revision_id).collect();
+            assert_eq!(ids, (1..=id).collect::<Vec<_>>(), "stack of D{id}");
+        }
+    }
+
+    /// A stack that leaves the queue and comes back into it: the parents found while walking up
+    /// from D5 are already known from D3's and D1's own walks, so only the revisions outside the
+    /// queue are looked up.
+    #[tokio::test]
+    async fn resolve_stacks_follows_parents_outside_the_queue_back_into_it() {
+        let server = MockServer::start().await;
+        let edge = |source: u64, destination: u64| json!({"sourcePHID": format!("PHID-DREV-{source}"), "destinationPHID": format!("PHID-DREV-{destination}")});
+        // D5 -> D4 -> D3 -> D2 -> D1 -> D0, where D5, D3 and D1 are in the queue, and D0 has
+        // landed.
+        Mock::given(method("POST"))
+            .and(path("/api/edge.search"))
+            .and(body_string_contains("sourcePHIDs%5B0%5D=PHID-DREV-1"))
+            .and(body_string_contains("sourcePHIDs%5B1%5D=PHID-DREV-3"))
+            .and(body_string_contains("sourcePHIDs%5B2%5D=PHID-DREV-5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[
+                edge(1, 0),
+                edge(3, 2),
+                edge(5, 4),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/differential.revision.search"))
+            .and(body_string_contains(
+                "constraints%5Bphids%5D%5B0%5D=PHID-DREV-0",
+            ))
+            .and(body_string_contains(
+                "constraints%5Bphids%5D%5B1%5D=PHID-DREV-2",
+            ))
+            .and(body_string_contains(
+                "constraints%5Bphids%5D%5B2%5D=PHID-DREV-4",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_response(&[
+                revision_json(0, "published"),
+                revision_json(2, "needs-review"),
+                revision_json(4, "needs-review"),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/edge.search"))
+            .and(body_string_contains("sourcePHIDs%5B0%5D=PHID-DREV-2"))
+            .and(body_string_contains("sourcePHIDs%5B1%5D=PHID-DREV-4"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(search_response(&[edge(2, 1), edge(4, 3)])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let seeds: Vec<RevisionItem> = [1, 3, 5]
+            .into_iter()
+            .map(|id| revision_item(id, "needs-review"))
+            .collect();
+        let src = MozPhabSource::for_test(cfg(&server.uri()), Some("t".into()));
+        let stacks = src.resolve_stacks(&seeds).await.unwrap();
+
+        for id in [1, 3, 5] {
+            let ids: Vec<u64> = stacks[&id].iter().map(|m| m.revision_id).collect();
+            assert_eq!(ids, (1..=id).collect::<Vec<_>>(), "stack of D{id}");
+        }
     }
 
     /// Run `fetch_queue` against a mock queue holding one revision, D1, in the repo `repo` (a
