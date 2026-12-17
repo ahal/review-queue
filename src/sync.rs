@@ -403,6 +403,7 @@ fn record_review(review: &Review, state: &mut State, report: &mut SyncReport) {
                 url: String::new(),
                 repo: review.repo.clone(),
                 kind: review.kind.clone(),
+                reviewer: review.reviewer.clone(),
                 version: String::new(),
                 in_queue: true,
                 resolved: false,
@@ -421,6 +422,7 @@ fn record_review(review: &Review, state: &mut State, report: &mut SyncReport) {
     entry.url = review.url.clone();
     entry.repo = review.repo.clone();
     entry.kind = review.kind.clone();
+    entry.reviewer = review.reviewer.clone();
     entry.version = review.version.clone();
     entry.ancestors = review.ancestors.clone();
     entry.in_queue = true;
@@ -496,6 +498,7 @@ fn review_from_entry(entry: &ReviewEntry) -> Review {
         repo: entry.repo.clone(),
         version: entry.version.clone(),
         kind: entry.kind.clone(),
+        reviewer: entry.reviewer.clone(),
         diff_stat: entry.diff_stat.clone(),
         description: entry.description.clone(),
         modified: entry.modified,
@@ -2039,6 +2042,7 @@ mod tests {
                 unsupported: None,
             },
             kind: crate::source::ReviewKind::Direct,
+            reviewer: None,
             version: "1".into(),
             in_queue: true,
             resolved: false,
@@ -2138,6 +2142,7 @@ mod tests {
                 },
                 version: version.into(),
                 kind: crate::source::ReviewKind::Direct,
+                reviewer: None,
                 diff_stat: None,
                 description: None,
                 modified: None,

@@ -40,7 +40,7 @@ use cursive::views::{Dialog, LinearLayout, OnEventView, SelectView, TextView};
 use crate::config::{self, Config, SortOrder};
 use crate::paths::Paths;
 use crate::repo::{NeedsClone, OnMissing};
-use crate::source::ReviewSource;
+use crate::source::{ReviewKind, ReviewSource};
 use crate::stacks;
 use crate::state::{ReviewEntry, ReviewKey, State};
 use crate::sync;
@@ -602,10 +602,12 @@ fn ansi(c: BaseColor) -> Color {
     Color::Dark(c)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_label(
     e: &ReviewEntry,
     key_w: usize,
     author_w: usize,
+    title_w: Option<usize>,
     expanded: bool,
     link: Option<Link>,
     spin: Option<Spin>,
@@ -653,8 +655,80 @@ fn row_label(
         .map_or_else(|| "-".to_string(), |t| format_age(t, chrono::Utc::now()));
     out.append_styled(format!("{age:>AGE_W$}"), Effect::Dim);
     out.append_plain("  ");
-    out.append_plain(&e.title);
+    // `title_w` is where the reviewer column starts: every title is padded or cut to it so they
+    // all end at the same place and the reviewers line up. The title's own `r=`/`r?` list is
+    // dropped since the column replaces it; the expanded view still shows the title exactly.
+    let title = title_without_reviewers(&e.title);
+    match title_w {
+        Some(title_w) => {
+            out.append_plain(truncate(&title, title_w));
+            if let Some(reviewer) = reviewer_label(e) {
+                out.append_plain("  ");
+                out.append_styled(reviewer, Effect::Dim);
+            }
+        }
+        None => out.append_plain(title),
+    }
     out
+}
+
+/// Columns a title keeps before the reviewer column however narrow the terminal is.
+const MIN_TITLE_W: usize = 20;
+
+/// Columns a row takes before its title.
+fn title_offset(key_w: usize, author_w: usize) -> usize {
+    // marker + space, icon + space, id + connector, two spaces, author, two spaces, age, two
+    // spaces.
+    2 + 2 + key_w + LINK_W + 2 + author_w + 2 + AGE_W + 2
+}
+
+/// Where the reviewer column starts, measured from the title: just past the longest title, or
+/// earlier if that would push the widest reviewer off a `width`-column screen. `None` when no
+/// review in `entries` has a reviewer to show.
+fn reviewer_column(
+    entries: &[ReviewEntry],
+    key_w: usize,
+    author_w: usize,
+    width: usize,
+) -> Option<usize> {
+    let reviewer_w = entries
+        .iter()
+        .filter_map(|e| reviewer_label(e).map(|r| r.chars().count()))
+        .max()?;
+    let longest = entries
+        .iter()
+        .map(|e| title_without_reviewers(&e.title).chars().count())
+        .max()
+        .unwrap_or(0);
+    let room = width.saturating_sub(title_offset(key_w, author_w) + 2 + reviewer_w);
+    Some(longest.min(room).max(MIN_TITLE_W))
+}
+
+/// Why `e` is in my queue: the group it was requested through, in its source's own mention
+/// syntax (`@org/team` on GitHub, `#project` on Phabricator, less any `-reviewers` suffix), or `@` and my own username for a
+/// direct request. `None` for a direct request saved before rq recorded the username.
+pub fn reviewer_label(e: &ReviewEntry) -> Option<String> {
+    match &e.kind {
+        // GitHub teams are mentioned as `@org/team`. Phabricator accepts `#build` for
+        // `#build-reviewers`, so the suffix is dropped to save room.
+        ReviewKind::Group(group) if e.key.source == crate::source::github::NAME => {
+            Some(format!("@{group}"))
+        }
+        ReviewKind::Group(group) => Some(format!(
+            "#{}",
+            group.strip_suffix("-reviewers").unwrap_or(group)
+        )),
+        ReviewKind::Direct => e.reviewer.as_ref().map(|r| format!("@{r}")),
+    }
+}
+
+/// `title` without its reviewer list (`r=alice,#group`, `r?bob`), with whitespace collapsed.
+pub fn title_without_reviewers(title: &str) -> String {
+    title
+        .split_whitespace()
+        .filter(|token| !token.starts_with("r=") && !token.starts_with("r?"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Colors a diffstat line: the `+`/`-` graph after a file's `|` becomes green/red, and in the
@@ -782,6 +856,7 @@ fn build_rows(
         .flat_map(|(i, s)| s.members.iter().map(move |k| (k, i)))
         .collect();
 
+    let title_w = reviewer_column(entries, key_w, author_w, width);
     let mut rows = Vec::new();
     for e in entries {
         let stack = stack_of.get(&e.key).map(|&i| &stacks[i]);
@@ -802,6 +877,7 @@ fn build_rows(
                 e,
                 key_w,
                 author_w,
+                title_w,
                 is_expanded,
                 link,
                 spin,
@@ -1579,6 +1655,7 @@ mod tests {
                 unsupported: None,
             },
             kind: ReviewKind::Direct,
+            reviewer: None,
             version: "1".into(),
             in_queue: true,
             resolved: false,
@@ -2205,13 +2282,116 @@ key = "u"
     }
 
     #[test]
+    fn reviewers_line_up_in_a_column_after_the_titles() {
+        let mut direct = entry("D1", None);
+        direct.title = "Bug 2 - Tidy up r?ahal".into();
+        direct.reviewer = Some("ahal".into());
+        let mut phab = entry("D2", None);
+        phab.title = "Bug 1 - Fix it r=alice,#build-reviewers".into();
+        phab.kind = ReviewKind::Group("build-reviewers".into());
+        let mut gh = entry("x", None);
+        gh.key = ReviewKey::new("gh", "o/r/1");
+        gh.kind = ReviewKind::Group("mozilla/build".into());
+        // Saved before rq recorded the username: no reviewer to show.
+        let old = entry("D3", None);
+
+        let entries = [direct, phab, gh, old];
+        let (key_w, author_w) = column_widths(&entries);
+        let rows = build_rows(
+            &entries,
+            key_w,
+            author_w,
+            &[ReviewKey::new("moz", "D2")].into(),
+            DEFAULT_WIDTH,
+            &Spinners::new(),
+            &BTreeSet::new(),
+        );
+        let labels: Vec<String> = rows.iter().map(|(l, _)| l.source().to_string()).collect();
+        let entry_rows: Vec<&String> = rows
+            .iter()
+            .zip(&labels)
+            .filter(|((_, row), _)| matches!(row, Row::Entry(_)))
+            .map(|(_, l)| l)
+            .collect();
+        // All titles are shorter than `MIN_TITLE_W`, so the column starts 20 columns in.
+        let at = title_offset(key_w, author_w) + MIN_TITLE_W + 2;
+        let column = |l: &str| l.chars().skip(at).collect::<String>();
+        assert_eq!(column(entry_rows[0]), "@ahal");
+        assert_eq!(column(entry_rows[1]), "#build");
+        assert_eq!(column(entry_rows[2]), "@mozilla/build");
+        // No reviewer to show, but the title is still padded to the same width.
+        assert!(
+            entry_rows[3].ends_with(&format!("  {:<MIN_TITLE_W$}", "Fix the thing")),
+            "{}",
+            entry_rows[3]
+        );
+        assert!(
+            entry_rows[0].contains("  Bug 2 - Tidy up  "),
+            "{}",
+            entry_rows[0]
+        );
+        assert!(
+            entry_rows[1].contains("  Bug 1 - Fix it  "),
+            "{}",
+            entry_rows[1]
+        );
+        // The expanded view keeps the exact title.
+        assert!(labels.contains(&format!(
+            "{DETAIL_INDENT}Bug 1 - Fix it r=alice,#build-reviewers"
+        )));
+    }
+
+    #[test]
+    fn the_reviewer_column_follows_the_longest_title_but_stays_on_screen() {
+        let mut long = entry("D1", None);
+        long.title = "word ".repeat(30).trim_end().to_string();
+        let mut group = entry("D2", None);
+        group.kind = ReviewKind::Group("build-reviewers".into());
+        let mut medium = entry("D3", None);
+        medium.title = "a".repeat(30);
+
+        // Without the long title the column sits just past the 30-column one.
+        assert_eq!(
+            reviewer_column(&[group.clone(), medium], 6, 6, 200),
+            Some(30)
+        );
+        // The long title would push it off an 80-column screen, so it stops where the group
+        // still fits.
+        let title_w = reviewer_column(&[long.clone(), group.clone()], 6, 6, 80).unwrap();
+        // The long direct title is cut at the same place.
+        let cut = row_label(&long, 6, 6, Some(title_w), false, None, None, false);
+        assert_eq!(cut.width(), title_offset(6, 6) + title_w);
+        assert!(cut.source().ends_with('\u{2026}'));
+        assert_eq!(title_offset(6, 6) + title_w + 2 + "#build".len(), 80);
+        group.title = "x".repeat(100);
+        let label = row_label(&group, 6, 6, Some(title_w), false, None, None, false);
+        assert_eq!(label.width(), 80);
+        assert!(label.source().ends_with("\u{2026}  #build"));
+    }
+
+    #[test]
+    fn reviewer_lists_are_stripped_from_the_title() {
+        assert_eq!(title_without_reviewers("Fix it r=#build"), "Fix it");
+        assert_eq!(title_without_reviewers("Fix it. r?ahal!"), "Fix it.");
+        assert_eq!(
+            title_without_reviewers("Bug 1 - Fix it r=alice,#build DONTBUILD"),
+            "Bug 1 - Fix it DONTBUILD"
+        );
+        assert_eq!(
+            title_without_reviewers("Fix the r=x  parser"),
+            "Fix the parser"
+        );
+        assert_eq!(title_without_reviewers("Use r = 2"), "Use r = 2");
+    }
+
+    #[test]
     fn a_row_shows_how_long_ago_the_review_was_modified() {
         let mut e = entry("D1", None);
-        let unknown = row_label(&e, 5, 6, false, None, None, false)
+        let unknown = row_label(&e, 5, 6, None, false, None, None, false)
             .source()
             .to_string();
         e.modified = Some(chrono::Utc::now() - chrono::Duration::hours(3));
-        let known = row_label(&e, 5, 6, false, None, None, false)
+        let known = row_label(&e, 5, 6, None, false, None, None, false)
             .source()
             .to_string();
         assert!(unknown.contains("   -  Fix the thing"), "{unknown}");
@@ -2221,14 +2401,14 @@ key = "u"
     #[test]
     fn a_fetching_row_shows_a_spinner_instead_of_the_workspace_icon() {
         let e = entry("D1", None);
-        let plain = row_label(&e, 5, 6, false, None, None, false)
+        let plain = row_label(&e, 5, 6, None, false, None, None, false)
             .source()
             .to_string();
         let spin = Spin {
             frame: 0,
             cancelling: false,
         };
-        let spinning = row_label(&e, 5, 6, false, None, Some(spin), false)
+        let spinning = row_label(&e, 5, 6, None, false, None, Some(spin), false)
             .source()
             .to_string();
         assert!(spinning.contains(SPINNER_FRAMES[0]));
@@ -2240,10 +2420,10 @@ key = "u"
     fn a_review_missing_from_a_partial_workspace_is_marked() {
         let mut e = entry("D1", None);
         e.stack_id = Some("moz/D1".into());
-        let fetched = row_label(&e, 5, 6, false, None, None, false)
+        let fetched = row_label(&e, 5, 6, None, false, None, None, false)
             .source()
             .to_string();
-        let missing = row_label(&e, 5, 6, false, None, None, true)
+        let missing = row_label(&e, 5, 6, None, false, None, None, true)
             .source()
             .to_string();
         assert!(fetched.contains('\u{2913}'));

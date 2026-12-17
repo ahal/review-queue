@@ -75,6 +75,9 @@ pub struct Review {
     /// updates that require re-syncing the workspace.
     pub version: String,
     pub kind: ReviewKind,
+    /// My username at the source, shown as the reason a direct request is in the queue. `None`
+    /// if the source couldn't tell.
+    pub reviewer: Option<String>,
     /// Diffstat (same summary format `git diff --stat`/`jj diff --stat` print), fetched
     /// best-effort as part of the same `fetch_queue()` call that built this `Review` - `None` if
     /// the source couldn't get one (no active diff, a Conduit/API hiccup, etc). Carried straight
