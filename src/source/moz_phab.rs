@@ -206,6 +206,7 @@ impl MozPhabSource {
         }
         Ok(Me {
             phid: who.phid,
+            user_name: who.user_name,
             phids,
             group_names,
         })
@@ -634,6 +635,7 @@ impl ReviewSource for MozPhabSource {
     async fn fetch_queue(&self) -> Result<Queue> {
         let Me {
             phid: my_phid,
+            user_name,
             phids: mine_phids,
             group_names,
         } = &self.me().await?;
@@ -711,6 +713,7 @@ impl ReviewSource for MozPhabSource {
                 repo,
                 version,
                 kind: kind.clone(),
+                reviewer: Some(user_name.clone()).filter(|u| !u.is_empty()),
                 diff_stat: diff_stats.get(&rev.id).cloned(),
                 description: rev.fields.summary.clone(),
                 modified: rev
@@ -806,6 +809,8 @@ impl ReviewSource for MozPhabSource {
 #[derive(Serialize, Deserialize)]
 struct Me {
     phid: String,
+    /// Required (no `serde(default)`) so identities cached before it existed are looked up again.
+    user_name: String,
     /// `[phid, ...my group phids]`.
     phids: Vec<String>,
     group_names: HashMap<String, String>,
@@ -892,7 +897,11 @@ fn bucket_revision(
     if rev.fields.status.value != "needs-review" {
         return None;
     }
-    let matched = mine.iter().find(|r| is_actionable(&r.status))?;
+    // A direct request wins over a group one: it's the more specific reason you're reviewing.
+    let actionable = || mine.iter().filter(|r| is_actionable(&r.status));
+    let matched = actionable()
+        .find(|r| r.reviewer_phid == my_phid)
+        .or_else(|| actionable().next())?;
     Some(if matched.reviewer_phid == my_phid {
         ReviewKind::Direct
     } else {
@@ -1065,6 +1074,8 @@ struct SearchCursor {
 #[derive(Debug, Deserialize)]
 struct WhoAmI {
     phid: String,
+    #[serde(rename = "userName", default)]
+    user_name: String,
 }
 
 #[derive(Deserialize)]
@@ -1373,6 +1384,19 @@ mod tests {
         assert_eq!(
             bucket_revision(ME, &mine(), &groups(), &rev),
             Some(ReviewKind::Group("reviewers".to_string()))
+        );
+    }
+
+    #[test]
+    fn bucket_prefers_direct_over_group_match() {
+        let rev = revision(
+            "PHID-USER-author",
+            "needs-review",
+            vec![(GROUP, "added"), (ME, "added")],
+        );
+        assert_eq!(
+            bucket_revision(ME, &mine(), &groups(), &rev),
+            Some(ReviewKind::Direct)
         );
     }
 
@@ -1750,6 +1774,7 @@ mod tests {
         );
         assert_eq!(r.version, "1700000000");
         assert_eq!(r.kind, ReviewKind::Direct);
+        assert_eq!(r.reviewer.as_deref(), Some("ahal"));
         assert_eq!(
             r.repo.urls,
             vec!["https://phab.example.com/source/proj.git".to_string()]
@@ -1980,6 +2005,7 @@ mod tests {
             },
             version: "1".into(),
             kind: ReviewKind::Direct,
+            reviewer: None,
             diff_stat: None,
             description: None,
             modified: None,
@@ -2047,6 +2073,7 @@ mod tests {
             },
             version: "1".into(),
             kind: ReviewKind::Direct,
+            reviewer: None,
             diff_stat: None,
             description: None,
             modified: None,

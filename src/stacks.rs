@@ -89,6 +89,7 @@ mod tests {
                 unsupported: None,
             },
             kind: ReviewKind::Direct,
+            reviewer: None,
             version: "1".into(),
             in_queue: true,
             resolved: false,

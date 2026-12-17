@@ -31,6 +31,11 @@
 //! from its id rather than caching data from `fetch_queue`, so they stay correct even if called
 //! much later against stale state.
 //!
+//! Kind: a PR is `ReviewKind::Group("{owner}/{team}")` when it requests a (non-ignored) team but
+//! not me personally, using the first such team without checking membership; otherwise `Direct`.
+//! Telling the two apart needs my login (`GET /user`, cached); if that fails, everything is
+//! labelled `Direct` rather than failing the queue.
+//!
 //! `fetch_status`: `GET /repos/{owner}/{repo}/pulls/{n}` for each tracked PR. `state == "closed"`
 //! (merged or not) counts as `Lifecycle::Resolved`.
 
@@ -169,7 +174,30 @@ impl GithubSource {
             .await
     }
 
-    async fn review_from_pull(&self, owner: &str, repo: &str, pr: &PullRequest) -> Result<Review> {
+    /// `Group("{owner}/{team}")` when the PR asks for a team rather than `login` personally,
+    /// using the first requested team that isn't ignored (team membership isn't looked up).
+    /// `Direct` otherwise, including when `login` is unknown.
+    fn review_kind(&self, owner: &str, pr: &PullRequest, login: Option<&str>) -> ReviewKind {
+        let Some(login) = login else {
+            return ReviewKind::Direct;
+        };
+        if pr.requested_reviewers.iter().any(|u| u.login == login) {
+            return ReviewKind::Direct;
+        }
+        pr.requested_teams
+            .iter()
+            .map(|t| format!("{owner}/{}", t.slug))
+            .find(|team| !self.cfg.ignore_teams.contains(team))
+            .map_or(ReviewKind::Direct, ReviewKind::Group)
+    }
+
+    async fn review_from_pull(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr: &PullRequest,
+        login: Option<&str>,
+    ) -> Result<Review> {
         let base_repo = pr.base.repo.as_ref().context("PR has no base repo")?;
         let diff_stat = match self.file_changes_for(owner, repo, pr.number).await {
             Ok(changes) => format_diffstat(&changes),
@@ -188,7 +216,8 @@ impl GithubSource {
                 unsupported: None,
             },
             version: pr.head.sha.clone(),
-            kind: ReviewKind::Direct,
+            kind: self.review_kind(owner, pr, login),
+            reviewer: login.map(str::to_string),
             diff_stat: Some(diff_stat),
             description: pr.body.clone(),
             modified: pr.updated_at,
@@ -262,6 +291,13 @@ impl ReviewSource for GithubSource {
             );
         }
 
+        // Only used to tell direct requests from team ones, so a failed lookup just labels
+        // everything direct rather than failing the whole queue.
+        let login = self
+            .login()
+            .await
+            .inspect_err(|e| tracing::warn!("looking up the GitHub user: {e:#}"))
+            .ok();
         let q = self.build_query();
         let mut queue = Queue::default();
         let mut page = 1u32;
@@ -278,7 +314,7 @@ impl ReviewSource for GithubSource {
             for item in &resp.items {
                 let (owner, repo, number) = parse_pr_url(&item.html_url)?;
                 let review = match self.fetch_pull(&owner, &repo, number).await {
-                    Ok(pr) => self.review_from_pull(&owner, &repo, &pr).await,
+                    Ok(pr) => self.review_from_pull(&owner, &repo, &pr, login).await,
                     Err(e) => Err(e),
                 };
                 match review {
@@ -632,6 +668,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_queue_labels_team_only_requests_with_the_team() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": "me"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": (1..=4)
+                    .map(|n| serde_json::json!({"html_url": format!("https://github.com/o/r/pull/{n}")}))
+                    .collect::<Vec<_>>()
+            })))
+            .mount(&server)
+            .await;
+        let pull = |number: u64, users: &[&str], teams: &[&str]| {
+            let mut pr = pull_json("o", "r", number, None);
+            pr["requested_reviewers"] = users
+                .iter()
+                .map(|u| serde_json::json!({"login": u}))
+                .collect();
+            pr["requested_teams"] = teams
+                .iter()
+                .map(|t| serde_json::json!({"slug": t}))
+                .collect();
+            pr
+        };
+        for (number, body) in [
+            // Requested directly, and also through a team: direct wins.
+            (1, pull(1, &["me"], &["devs"])),
+            // Only a team (someone else is requested personally).
+            (2, pull(2, &["someone"], &["devs", "build"])),
+            // The first team is ignored, so the next one is used.
+            (3, pull(3, &[], &["ignored", "build"])),
+            // Neither me nor a team, e.g. the search index trailing a change.
+            (4, pull(4, &[], &[])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/pulls/{number}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+
+        let mut c = cfg();
+        c.ignore_teams = vec!["o/ignored".into()];
+        let src = GithubSource::for_test(c, Some("t".into()), server.uri(), SEARCH_PER_PAGE);
+        let reviews = src.fetch_queue().await.unwrap().reviews;
+        assert!(reviews.iter().all(|r| r.reviewer.as_deref() == Some("me")));
+        let kinds: Vec<ReviewKind> = reviews.into_iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ReviewKind::Direct,
+                ReviewKind::Group("o/devs".into()),
+                ReviewKind::Group("o/build".into()),
+                ReviewKind::Direct,
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn parses_id_round_trip() {
         assert_eq!(
             parse_id("mozilla/gecko-dev/123").unwrap(),
@@ -737,6 +838,7 @@ mod tests {
                 "mozilla",
                 "gecko-dev",
                 &serde_json::from_value(pull_json("mozilla", "gecko-dev", 123, None)).unwrap(),
+                None,
             )
             .await
             .unwrap();
@@ -763,6 +865,7 @@ mod tests {
                 "mozilla",
                 "gecko-dev",
                 &serde_json::from_value(pull_json("mozilla", "gecko-dev", 123, None)).unwrap(),
+                None,
             )
             .await
             .unwrap();
@@ -854,6 +957,7 @@ mod tests {
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,
+            reviewer: None,
             diff_stat: None,
             description: None,
             modified: None,
@@ -907,6 +1011,7 @@ mod tests {
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,
+            reviewer: None,
             diff_stat: None,
             description: None,
             modified: None,
@@ -949,6 +1054,7 @@ mod tests {
             },
             version: "deadbeef".into(),
             kind: ReviewKind::Direct,
+            reviewer: None,
             diff_stat: None,
             description: None,
             modified: None,

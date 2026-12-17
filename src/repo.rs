@@ -748,6 +748,7 @@ mod tests {
                 unsupported: None,
             },
             kind: crate::source::ReviewKind::Direct,
+            reviewer: None,
             version: "1".into(),
             in_queue: true,
             resolved: false,

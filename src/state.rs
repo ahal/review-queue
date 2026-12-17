@@ -93,6 +93,9 @@ pub struct ReviewEntry {
     /// fetch`/the TUI can resolve a canonical repo later without re-querying the source.
     pub repo: RepoRef,
     pub kind: ReviewKind,
+    /// See `Review::reviewer`. Missing from entries saved before rq recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     /// Diff ID / head SHA (or comma-joined stack of diff IDs for Phabricator) last seen from the
     /// source - independent of whether a workspace has caught up to it.
     pub version: String,
@@ -317,6 +320,7 @@ mod tests {
                 unsupported: None,
             },
             kind: ReviewKind::Direct,
+            reviewer: None,
             version: "1".into(),
             in_queue: true,
             resolved: false,

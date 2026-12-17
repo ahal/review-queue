@@ -360,7 +360,9 @@ async fn list(
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    table.set_header(vec!["KEY", "TITLE", "AUTHOR", "MODIFIED", "STATUS", "PATH"]);
+    table.set_header(vec![
+        "KEY", "TITLE", "REVIEWER", "AUTHOR", "MODIFIED", "STATUS", "PATH",
+    ]);
     let now = chrono::Utc::now();
     for e in &entries {
         let (status, path) = match state.workspace_of(e) {
@@ -370,15 +372,19 @@ async fn list(
             ),
             None => ("not fetched".to_string(), "-".to_string()),
         };
-        table.add_row(vec![
+        let mut row = vec![
             e.key.slug(),
-            e.title.clone(),
+            tui::title_without_reviewers(&e.title),
+            tui::reviewer_label(e).unwrap_or_default(),
+        ];
+        row.extend([
             e.author.clone(),
             e.modified
                 .map_or_else(|| "-".to_string(), |t| tui::format_age(t, now)),
             status,
             path,
         ]);
+        table.add_row(row);
     }
     println!("{table}");
     Ok(())
