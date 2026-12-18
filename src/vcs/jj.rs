@@ -160,6 +160,11 @@ impl JjVcs {
         for dry_run in [true, false] {
             let mut cmd = Command::new("patch");
             cmd.current_dir(ws).args(["-p1", "-i"]).arg(file.path());
+            // Windows builds otherwise read the diff in text mode, where the C runtime's `ftell`
+            // is wrong for LF-only lines and older ones (GnuWin32's 2.5.9) find no hunks.
+            if cfg!(windows) {
+                cmd.arg("--binary");
+            }
             if dry_run {
                 cmd.arg("--dry-run");
             }
@@ -1193,7 +1198,12 @@ mod tests {
             .unwrap();
 
         let residue = vcs.residue(&f.canon).unwrap();
-        assert_eq!(residue.workspaces, vec![ws.canonicalize().unwrap()]);
+        let workspaces: Vec<_> = residue
+            .workspaces
+            .iter()
+            .map(|p| p.canonicalize().unwrap())
+            .collect();
+        assert_eq!(workspaces, vec![ws.canonicalize().unwrap()]);
         assert_eq!(residue.pins.into_iter().collect::<Vec<_>>(), vec!["moz/D8"]);
         assert_eq!(
             vcs.canonical_repo(&ws).unwrap(),

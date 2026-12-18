@@ -9,7 +9,7 @@ out as git worktrees or jj workspaces.
 cargo install review-queue
 ```
 
-Runs on Linux and macOS for now.
+Runs on Linux, macOS and Windows.
 
 Phabricator support needs [`moz-phab`](https://github.com/mozilla-conduit/review).
 
@@ -59,6 +59,16 @@ the ones listed.
 | -------- | --------------------------------------------------------- | ------------------------------------------------ |
 | Linux    | `$XDG_CONFIG_HOME/review-queue/config.toml` (`~/.config`) | `$XDG_DATA_HOME/review-queue` (`~/.local/share`) |
 | macOS    | `~/Library/Application Support/review-queue/config.toml`  | `~/Library/Application Support/review-queue`     |
+| Windows  | `%LOCALAPPDATA%/review-queue/config/config.toml`          | `%LOCALAPPDATA%/review-queue/data`               |
+
+Note for Windows users: Windows limits paths to 260 characters by default.
+Our default location for repo paths can overrun this -- as of the time of this
+writing, the longest path in mozilla-central is 214 characters.  Set `data_dir`
+to a shorter path if `rq` shows an error about path length.  Write it with
+forward slashes (`data_dir = "C:/rq"`) or single quotes (`data_dir = 'C:\rq'`),
+since TOML reads a backslash inside double quotes as an escape.  Be conscious of
+permissions for paths you use.  For example, remember that the drive root
+folder is typically accessible by all users on the machine.
 
 ```toml
 workdir = "~/dev"           # existing checkouts here are used instead of cloning
@@ -77,7 +87,7 @@ ignore_repos = ["mozilla/some-noisy-repo"]
 
 [source.moz-phab]
 url = "https://phabricator.services.mozilla.com"
-# token / token_cmd; falls back to ~/.arcrc
+# token / token_cmd; falls back to ~/.arcrc (%APPDATA%/.arcrc on Windows)
 # include_groups = true
 ```
 
@@ -93,7 +103,7 @@ its invocation. Add your own:
 key = "v"
 
 [targets.diffview]
-command = "nvim +DiffviewOpen"   # run via sh -c
+command = "nvim +DiffviewOpen"   # run via sh -c (cmd /c on Windows)
 key = "D"                        # optional; j k h l q d f r s ? are reserved
 workspace = true                 # default: fetch first and run in the workspace
 wait = true                      # default: suspend the TUI until it exits

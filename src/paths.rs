@@ -1,5 +1,6 @@
 //! Platform path resolution for config and data directories, via `directories::ProjectDirs`:
-//! XDG on Linux, `~/Library/Application Support/review-queue/` (for both) on macOS.
+//! XDG on Linux, `~/Library/Application Support/review-queue/` (for both) on macOS,
+//! `%LOCALAPPDATA%\review-queue\{config,data}` on Windows.
 //!
 //! Layout:
 //! - config: `{config_dir}/config.toml`
@@ -28,8 +29,8 @@ impl Paths {
         let dirs = ProjectDirs::from("", "", "review-queue")
             .context("could not determine home directory")?;
         Ok(Self {
-            config_dir: dirs.config_dir().to_path_buf(),
-            data_dir: dirs.data_dir().to_path_buf(),
+            config_dir: dirs.config_local_dir().to_path_buf(),
+            data_dir: dirs.data_local_dir().to_path_buf(),
         })
     }
 

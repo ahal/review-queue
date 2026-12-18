@@ -29,6 +29,63 @@ use crate::vcs::{PartialApply, Residue, Vcs, pin_name};
 
 pub struct GitVcs;
 
+/// Whether git is configured to create paths past Windows' usual limit, as seen from `dir`.
+#[cfg(windows)]
+pub(crate) fn long_paths_enabled(dir: &Path) -> bool {
+    GitVcs
+        .run(dir, &["config", "--type=bool", "--get", "core.longpaths"])
+        .is_ok_and(|value| value == "true")
+}
+
+/// Without `core.longpaths`, fail before checking out `rev` into `ws` if any of its paths
+/// would be longer than git can create there (259 characters for files, 247 for
+/// directories), rather than part-way through with an error per file. `dir` is any checkout
+/// of the repo, to run git in.
+#[cfg(windows)]
+pub(crate) fn ensure_paths_fit(dir: &Path, ws: &Path, rev: &str) -> Result<()> {
+    const MAX_FILE: usize = 259;
+    const MAX_DIR: usize = 247;
+    if long_paths_enabled(dir) {
+        return Ok(());
+    }
+    let ws = std::path::absolute(ws)?;
+    let prefix = ws.to_string_lossy().encode_utf16().count() + 1;
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(["ls-tree", "-r", "--name-only", "-z", rev])
+        .output()
+        .with_context(|| format!("listing the paths in {rev}"))?;
+    if !output.status.success() {
+        bail!(
+            "`git ls-tree` of {rev} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut count = 0;
+    let mut longest = 0;
+    for name in output.stdout.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(name);
+        let file_len = prefix + name.encode_utf16().count();
+        let dir_len = name
+            .rfind('/')
+            .map_or(0, |i| prefix + name[..i].encode_utf16().count());
+        if file_len > MAX_FILE || dir_len > MAX_DIR {
+            count += 1;
+            longest = longest.max(file_len);
+        }
+    }
+    if count > 0 {
+        bail!(
+            "{count} paths in {rev} are too long for Windows under {}; the longest needs \
+             {longest} characters. {}",
+            ws.display(),
+            crate::vcs::LONG_PATH_ADVICE
+        );
+    }
+    Ok(())
+}
+
 impl GitVcs {
     fn run(&self, dir: &Path, args: &[&str]) -> Result<String> {
         let output = Command::new("git")
@@ -39,11 +96,13 @@ impl GitVcs {
             .output()
             .with_context(|| format!("running `git {}` in {}", args.join(" "), dir.display()))?;
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            #[cfg(windows)]
+            let stderr = crate::vcs::explain_long_paths(&stderr);
             bail!(
-                "`git {}` in {} failed: {}",
+                "`git {}` in {} failed: {stderr}",
                 args.join(" "),
                 dir.display(),
-                String::from_utf8_lossy(&output.stderr).trim(),
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -161,12 +220,17 @@ impl GitVcs {
             .output()
             .with_context(|| format!("running `{program}`"))?;
         if !output.status.success() {
+            let stderr = crate::vcs::clean_output(&output.stderr);
+            let stdout = crate::vcs::clean_output(&output.stdout);
+            #[cfg(windows)]
+            let (stderr, stdout) = (
+                crate::vcs::explain_long_paths(&stderr),
+                crate::vcs::explain_long_paths(&stdout),
+            );
             bail!(
-                "`{program} {}` in {} failed: {}\n{}",
+                "`{program} {}` in {} failed: {stderr}\n{stdout}",
                 args.join(" "),
                 ws.display(),
-                crate::vcs::clean_output(&output.stderr),
-                crate::vcs::clean_output(&output.stdout),
             );
         }
         Ok(())
@@ -274,6 +338,8 @@ impl Vcs for GitVcs {
         // A failed earlier attempt whose directory was since deleted leaves a registered-but-
         // missing worktree, which makes `worktree add` at the same path refuse forever.
         self.run(repo, &["worktree", "prune"])?;
+        #[cfg(windows)]
+        ensure_paths_fit(repo, ws, &base)?;
         self.run(repo, &["worktree", "add", "--detach", &ws_str, &base])
             .with_context(|| format!("creating worktree at {}", ws.display()))?;
 
@@ -296,6 +362,8 @@ impl Vcs for GitVcs {
     ) -> Result<String> {
         let base = self.resolve_target(repo, checkout)?;
 
+        #[cfg(windows)]
+        ensure_paths_fit(repo, ws, &base)?;
         self.force_checkout(ws, &base)?;
 
         if let Err(e) = self.apply_checkout(ws, checkout) {
@@ -522,6 +590,68 @@ mod tests {
             rev_parse(&f.canon, "refs/review-queue/github/123/v1"),
             branch_head
         );
+    }
+
+    /// Commits a file whose path is too long to check out under the fixture's temp dir on
+    /// Windows, returning its path and a checkout of that commit.
+    #[cfg(windows)]
+    fn commit_long_path(f: &Fixture) -> (String, Checkout) {
+        let long = format!("{}/{}.txt", "d".repeat(100), "f".repeat(150));
+        let blob = String::from_utf8(
+            Command::new("git")
+                .current_dir(&f.canon)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let cacheinfo = format!("100644,{},{long}", blob.trim());
+        git(
+            &f.canon,
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        );
+        git(&f.canon, &["commit", "-q", "-m", "long"]);
+        let checkout = Checkout::Patches {
+            base: Some(rev_parse(&f.canon, "HEAD")),
+            patches: vec![],
+        };
+        (long, checkout)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn too_long_paths_fail_before_checking_anything_out() {
+        let f = fixture();
+        git(&f.canon, &["config", "core.longpaths", "false"]);
+        let (long, checkout) = commit_long_path(&f);
+        let ws = f._tmp.path().join("ws");
+
+        let err = GitVcs
+            .add_workspace(&f.canon, &ws, &checkout, "moz/D1", "1")
+            .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains("1 paths in "), "{msg}");
+        assert!(msg.contains(" characters. Set `data_dir`"), "{msg}");
+        assert!(!msg.contains(&long), "{msg}");
+        assert!(!ws.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn core_longpaths_skips_the_path_length_check() {
+        let f = fixture();
+        git(&f.canon, &["config", "core.longpaths", "true"]);
+        let (long, checkout) = commit_long_path(&f);
+        let ws = f._tmp.path().join("ws");
+
+        GitVcs
+            .add_workspace(&f.canon, &ws, &checkout, "moz/D1", "1")
+            .unwrap();
+
+        assert!(ws.join(&long).is_file());
     }
 
     #[test]
@@ -769,10 +899,15 @@ mod tests {
             .unwrap();
 
         let residue = vcs.residue(&f.canon).unwrap();
-        assert_eq!(residue.workspaces, vec![ws.canonicalize().unwrap()]);
+        let workspaces: Vec<_> = residue
+            .workspaces
+            .iter()
+            .map(|p| p.canonicalize().unwrap())
+            .collect();
+        assert_eq!(workspaces, vec![ws.canonicalize().unwrap()]);
         assert_eq!(residue.pins.into_iter().collect::<Vec<_>>(), vec!["moz/D8"]);
         assert_eq!(
-            vcs.canonical_repo(&ws).unwrap(),
+            vcs.canonical_repo(&ws).unwrap().canonicalize().unwrap(),
             f.canon.canonicalize().unwrap()
         );
     }

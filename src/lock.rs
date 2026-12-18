@@ -62,7 +62,22 @@ fn canonical_key(path: &Path) -> Result<std::path::PathBuf> {
 }
 
 fn escape(name: &str) -> String {
-    name.replace('%', "%25").replace('/', "%2F")
+    #[allow(unused_mut)]
+    let mut escaped = name.replace('%', "%25").replace('/', "%2F");
+    #[cfg(windows)]
+    for (c, code) in [
+        ('\\', "%5C"),
+        (':', "%3A"),
+        ('?', "%3F"),
+        ('*', "%2A"),
+        ('"', "%22"),
+        ('<', "%3C"),
+        ('>', "%3E"),
+        ('|', "%7C"),
+    ] {
+        escaped = escaped.replace(c, code);
+    }
+    escaped
 }
 
 fn open(path: &Path) -> Result<File> {

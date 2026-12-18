@@ -13,7 +13,11 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -25,6 +29,7 @@ jobs:
 
       # The jj backend's tests skip themselves when `jj` isn't on PATH.
       - name: Install jj
+        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -34,6 +39,19 @@ jobs:
             | tar xz -C "$HOME/.local/bin" ./jj
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/jj" --version
+
+      - name: Install jj (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "jj-$env:JJ_VERSION-x86_64-pc-windows-msvc.zip"
+          $dir = Join-Path $env:RUNNER_TEMP jj
+          gh release download $env:JJ_VERSION --repo jj-vcs/jj -p $zip -D $env:RUNNER_TEMP
+          Expand-Archive (Join-Path $env:RUNNER_TEMP $zip) $dir
+          $dir | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          & (Join-Path $dir jj.exe) --version
 
       - name: Format
         run: cargo fmt --check

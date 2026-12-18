@@ -120,6 +120,8 @@ pub struct RepoStore {
     workdir: Option<PathBuf>,
     workdir_cache_path: PathBuf,
     workdir_cache: Option<WorkdirCache>,
+    #[cfg(windows)]
+    clone_check_dir: Option<PathBuf>,
 }
 
 impl RepoStore {
@@ -135,7 +137,16 @@ impl RepoStore {
             workdir: config.workdir.clone(),
             workdir_cache: WorkdirCache::load(&workdir_cache_path)?,
             workdir_cache_path,
+            #[cfg(windows)]
+            clone_check_dir: None,
         })
+    }
+
+    /// Before `resolve` clones a repo, check that its paths fit under `dir`, where its first
+    /// workspace will be checked out.
+    #[cfg(windows)]
+    pub fn check_clone_paths_under(&mut self, dir: PathBuf) {
+        self.clone_check_dir = Some(dir);
     }
 
     /// Resolve `repo_ref` to a canonical local repo. See the module docs for the lookup order.
@@ -192,6 +203,10 @@ impl RepoStore {
                 dest.display()
             );
         } else {
+            #[cfg(windows)]
+            if let Some(dir) = &self.clone_check_dir {
+                ensure_clone_paths_fit(url, &dest, dir)?;
+            }
             clone_repo(url, &dest)?;
         }
 
@@ -365,7 +380,14 @@ fn clone_repo(url: &str, dest: &Path) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let output = std::process::Command::new("git")
-        .args(["clone", "--filter=blob:none", url, &dest.to_string_lossy()])
+        // Workspaces are worktrees with their own checkouts; this clone's would go unused.
+        .args([
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            url,
+            &dest.to_string_lossy(),
+        ])
         // Never block `rq sync` on an interactive credential prompt; fail instead.
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
@@ -377,19 +399,72 @@ fn clone_repo(url: &str, dest: &Path) -> Result<()> {
         } else {
             ""
         };
+        let stderr = stderr.trim().to_string();
         bail!(
-            "cloning {url} into {} failed: {}{hint}",
-            dest.display(),
-            stderr.trim()
+            "cloning {url} into {} failed: {stderr}{hint}",
+            dest.display()
         );
     }
     Ok(())
+}
+
+/// Fail before cloning `url` into `dest` if its default branch has paths too long to check out
+/// under `checkout_dir`. Only that branch's tip and its directory listing are fetched, so this
+/// takes a few seconds for a repo whose full clone would take many minutes before the checkout
+/// would fail. The listing is fetched into `dest` and removed again either way.
+#[cfg(windows)]
+fn ensure_clone_paths_fit(url: &str, dest: &Path, checkout_dir: &Path) -> Result<()> {
+    let parent = dest.parent().unwrap_or(dest);
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    if crate::vcs::git::long_paths_enabled(parent) {
+        return Ok(());
+    }
+    let checked = check_listed_paths(url, dest, checkout_dir);
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)
+            .with_context(|| format!("removing the path listing at {}", dest.display()))?;
+    }
+    checked
+}
+
+#[cfg(windows)]
+fn check_listed_paths(url: &str, probe: &Path, checkout_dir: &Path) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            "--depth=1",
+            "--filter=blob:none",
+            "--no-checkout",
+            url,
+            &probe.to_string_lossy(),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("listing the paths in {url}"))?;
+    if !output.status.success() {
+        bail!(
+            "listing the paths in {url} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let branch = std::process::Command::new("git")
+        .current_dir(probe)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "HEAD".to_string());
+    crate::vcs::git::ensure_paths_fit(probe, checkout_dir, &branch)
 }
 
 /// Normalize a clone URL so `git@github.com:o/r.git`, `https://github.com/o/r`, and
 /// `ssh://git@github.com/o/r` all compare equal, as `host/owner/repo`.
 pub fn normalize_url(url: &str) -> String {
     let url = url.trim().trim_end_matches(".git");
+    #[cfg(windows)]
+    let url = &without_drive_colon(&url.replace('\\', "/"));
 
     // scp-like syntax: git@host:owner/repo
     if let Some((host_part, path_part)) = url.split_once(':')
@@ -408,6 +483,21 @@ pub fn normalize_url(url: &str) -> String {
     }
 
     url.trim_matches('/').to_string()
+}
+
+/// `C:/a` as `C/a` (also inside `file:///C:/a`), so a local origin's name stays relative and
+/// `repos/{name}` can't resolve to the origin itself.
+#[cfg(windows)]
+fn without_drive_colon(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let path = url[start..].trim_start_matches('/');
+    let at = url.len() - path.len();
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}{}", &url[..at + 1], &url[at + 2..])
+        }
+        _ => url.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +527,19 @@ mod tests {
         let registry = Registry::load(&paths.repos_file()).unwrap();
         assert!(registry.repos.contains_key("example.com/a"));
         assert!(registry.repos.contains_key("example.com/b"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalizes_windows_local_paths_to_relative_names() {
+        assert_eq!(normalize_url(r"C:\src\repo"), "C/src/repo");
+        assert_eq!(normalize_url("C:/src/repo.git"), "C/src/repo");
+        assert_eq!(normalize_url("file:///C:/src/repo"), "C/src/repo");
+        assert_eq!(normalize_url(r"\\server\share\repo"), "server/share/repo");
+        assert_eq!(
+            normalize_url("git@github.com:mozilla-firefox/firefox.git"),
+            "github.com/mozilla-firefox/firefox"
+        );
     }
 
     #[test]
@@ -656,7 +759,9 @@ mod tests {
         git(&upstream, &["init", "-q", "-b", "main"]);
         git(&upstream, &["config", "user.name", "test"]);
         git(&upstream, &["config", "user.email", "test@example.com"]);
-        git(&upstream, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        std::fs::write(upstream.join("README.md"), "hello\n").unwrap();
+        git(&upstream, &["add", "README.md"]);
+        git(&upstream, &["commit", "-q", "-m", "base"]);
 
         let paths = paths_in(tmp.path());
         let config = Config::default();
@@ -666,6 +771,7 @@ mod tests {
         let canon1 = store.resolve(&repo_ref(&[&url]), OnMissing::Clone).unwrap();
         assert_eq!(canon1.vcs, VcsKind::Git);
         assert!(canon1.path.join(".git").exists());
+        assert!(!canon1.path.join("README.md").exists());
         store.save().unwrap();
 
         // A fresh store (simulating a later `rq sync` run) reuses the registered clone rather
@@ -682,6 +788,82 @@ mod tests {
             .resolve(&repo_ref(&[&format!("{url}.git")]), OnMissing::Clone)
             .unwrap();
         assert_eq!(canon3.path, canon1.path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn too_long_paths_fail_before_cloning() {
+        let tmp = TempDir::new().unwrap();
+        if crate::vcs::git::long_paths_enabled(tmp.path()) {
+            eprintln!("skipped: core.longpaths is set in the global git config");
+            return;
+        }
+        let upstream = tmp.path().join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        git(&upstream, &["config", "user.name", "test"]);
+        git(&upstream, &["config", "user.email", "test@example.com"]);
+        // 255 characters on its own, so too long to check out under any destination. It can't
+        // be written to disk either, so it goes straight into the index.
+        let long = format!("{}/{}.txt", "d".repeat(100), "f".repeat(150));
+        let blob = Command::new("git")
+            .current_dir(&upstream)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .stdout;
+        let cacheinfo = format!("100644,{},{long}", String::from_utf8(blob).unwrap().trim());
+        git(
+            &upstream,
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        );
+        git(&upstream, &["commit", "-q", "-m", "long"]);
+        let paths = paths_in(tmp.path());
+        let ws = paths.workspace_dir("phab/D1");
+        let url = upstream.to_string_lossy().to_string();
+        let mut store = RepoStore::load(&paths, &Config::default()).unwrap();
+        store.check_clone_paths_under(ws.clone());
+
+        let err = store
+            .resolve(&repo_ref(&[&url]), OnMissing::Clone)
+            .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!(
+                "1 paths in main are too long for Windows under {};",
+                std::path::absolute(&ws).unwrap().display()
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains(" characters. Set `data_dir`"), "{msg}");
+        assert!(!msg.contains(&long), "{msg}");
+        assert!(!msg.contains("cloning"), "{msg}");
+        assert!(!paths.repo_dir(&normalize_url(&url)).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_clone_fits_and_has_no_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let upstream = tmp.path().join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        git(&upstream, &["init", "-q", "-b", "main"]);
+        git(&upstream, &["config", "user.name", "test"]);
+        git(&upstream, &["config", "user.email", "test@example.com"]);
+        std::fs::write(upstream.join("README.md"), "hello\n").unwrap();
+        git(&upstream, &["add", "README.md"]);
+        git(&upstream, &["commit", "-q", "-m", "base"]);
+        let paths = paths_in(tmp.path());
+        let url = upstream.to_string_lossy().to_string();
+        let mut store = RepoStore::load(&paths, &Config::default()).unwrap();
+        store.check_clone_paths_under(paths.workspace_dir("phab/D1"));
+
+        let canon = store.resolve(&repo_ref(&[&url]), OnMissing::Clone).unwrap();
+
+        assert!(canon.path.join(".git").exists());
+        assert!(!canon.path.join("README.md").exists());
     }
 
     /// Regression test: a prior run that cloned a repo but crashed before saving `repos.json`
