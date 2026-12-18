@@ -209,6 +209,11 @@ pub fn run(
     siv.add_global_callback('f', fetch_selected);
     siv.add_global_callback('r', sync_and_reload);
     siv.add_global_callback('s', toggle_sort);
+    // Rows are pre-rendered strings padded/truncated to `terminal_width()`, so a resize would
+    // otherwise just re-lay-out the stale labels. A pre-event callback rather than a global one:
+    // cursive's own `WindowResize` pre-callback (which clears the screen) consumes the event, so
+    // a post-event callback would never fire. All matching pre-callbacks run.
+    siv.set_on_pre_event(Event::WindowResize, reload);
 
     run_event_loop(siv)
 }
